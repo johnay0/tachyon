@@ -1,0 +1,27 @@
+{
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Tachyon",
+        "width": 1080,
+        "height": 720,
+        "minWidth": 860,
+        "minHeight": 580,
+        "center": true,
+        "visible": false,
+        "decorations": true,
+        "transparent": false,
+        "backgroundColor": "#0b0b14",
+        "resizable": true,
+        "dragDropEnabled": false,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "trafficLightPosition": {
+          "x": 18,
+          "y": 22
+        }
+      }
+    ]
+  }
+}

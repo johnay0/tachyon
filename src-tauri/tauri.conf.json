@@ -1,0 +1,90 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Tachyon",
+  "version": "1.0.0",
+  "identifier": "dev.tachyon.client",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "withGlobalTauri": false,
+    "windows": [
+      {
+        "label": "main",
+        "title": "Tachyon",
+        "width": 1080,
+        "height": 720,
+        "minWidth": 860,
+        "minHeight": 580,
+        "center": true,
+        "visible": false,
+        "decorations": false,
+        "transparent": false,
+        "backgroundColor": "#0b0b14",
+        "resizable": true,
+        "dragDropEnabled": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self' ipc: http://ipc.localhost; connect-src 'self' ipc: http://ipc.localhost http://127.0.0.1:* ws://127.0.0.1:*; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:",
+      "devCsp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["deb", "rpm", "appimage", "nsis", "app", "dmg"],
+    "category": "Utility",
+    "shortDescription": "Blazingly fast sing-box client",
+    "longDescription": "Tachyon is a compact, beautiful desktop proxy client powered by the official sing-box core. Share links, subscriptions, rule-based routing, system proxy and TUN mode.",
+    "copyright": "\u00a9 2026 Tachyon contributors",
+    "license": "GPL-3.0-or-later",
+    "homepage": "https://github.com/johnay0/tachyon",
+    "createUpdaterArtifacts": true,
+    "externalBin": [
+      "binaries/tachyon-sing-box"
+    ],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper"
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "displayLanguageSelector": false
+      }
+    },
+    "macOS": {
+      "signingIdentity": "-",
+      "minimumSystemVersion": "11.0"
+    },
+    "linux": {
+      "deb": {
+        "depends": [
+          "libcap2-bin"
+        ]
+      },
+      "rpm": {
+        "depends": [
+          "libcap"
+        ]
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": [
+        "https://github.com/johnay0/tachyon/releases/latest/download/latest.json"
+      ],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDZFOEE1MTdCRjEwOEYxNzYKUldSMjhRanhlMUdLYmlEbyt5ZGs4SmloajBFL3JHU0x1OWoydms0N2l5NDlhcGplMWF2MzY5ZEEK"
+    }
+  }
+}
