@@ -328,8 +328,6 @@ fn tray_update(connected: bool, sysproxy: bool, tun: bool, tooltip: String, labe
         if let Ok(img) = Image::from_bytes(if connected { ICON_ON } else { ICON_OFF }) {
             let _ = t.icon.set_icon(Some(img));
         }
-        #[cfg(target_os = "macos")]
-        let _ = t.icon.set_icon_as_template(false);
     }
 }
 

@@ -17,7 +17,7 @@ Windows · macOS · Linux
 
 ---
 
-Tachyon is a proxy client that runs the **official, unmodified sing-box core**. It is not a fork or a patched build: the app downloads the release binary from SagerNet, puts it next to itself, and drives it through sing-box's own Clash API. The app is written in TypeScript with SolidJS on a small Tauri shell: no bundled browser engine, a ~70 KB (gzipped) UI and a native binary of a few MB.
+Tachyon is a proxy client that runs the **official, unmodified sing-box core**. It is not a fork or a patched build: every installer ships the release binary exactly as published on SagerNet's GitHub releases, and the app drives it through sing-box's own Clash API. The app is written in TypeScript with SolidJS on a small Tauri shell: no bundled browser engine, a ~70 KB (gzipped) UI and a ~10 MB native shell.
 
 It is a rewrite of [Throne](https://github.com/throneproj/Throne) (formerly Nekoray) for desktop. It keeps the ideas that make Throne useful and drops the C++/Qt baggage.
 

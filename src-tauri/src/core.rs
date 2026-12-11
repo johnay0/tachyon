@@ -280,7 +280,8 @@ fn apply_env<R: Runtime>(app: &AppHandle<R>, cmd: &mut Command, binary: &Path) {
             Ok(())
         });
     }
-    let _ = &dirs;
+    #[cfg(target_os = "macos")]
+    let _ = (cmd, dirs); // no libcronet on macOS; the core runs as-is
 }
 
 pub fn data_dir<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {

@@ -62,7 +62,9 @@ await pipeline(Readable.fromWeb(res.body), createWriteStream(archive));
 
 if (ext === "zip") {
   if (process.platform === "win32") {
-    execSync(`powershell -NoProfile -Command "Expand-Archive -Force -Path '${archive}' -DestinationPath '${work}'"`, { stdio: "inherit" });
+    // Windows 10+ ships bsdtar, which reads zip. (Expand-Archive breaks when PowerShell 5 and 7 module paths mix.)
+    const tar = join(process.env.SystemRoot || "C:\\Windows", "System32", "tar.exe");
+    execSync(`"${tar}" -xf "${archive}" -C "${work}"`, { stdio: "inherit" });
   } else {
     execSync(`unzip -q -o "${archive}" -d "${work}"`, { stdio: "inherit" });
   }
@@ -70,6 +72,10 @@ if (ext === "zip") {
   execSync(`tar -xzf "${archive}" -C "${work}"`, { stdio: "inherit" });
 }
 const extracted = join(work, name);
+if (!existsSync(join(extracted, isWin ? "sing-box.exe" : "sing-box"))) {
+  console.error(`extraction failed: ${extracted} has no sing-box binary`);
+  process.exit(1);
+}
 copyFileSync(join(extracted, isWin ? "sing-box.exe" : "sing-box"), target);
 if (!isWin) chmodSync(target, 0o755);
 
