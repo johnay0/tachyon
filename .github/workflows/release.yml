@@ -26,16 +26,20 @@ jobs:
       - id: release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
         run: |
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
+          # Drafts are invisible to the by-tag endpoint, so look through the list.
+          id=$(gh api "repos/$REPO/releases" --paginate --jq ".[] | select(.tag_name == \"$TAG\") | .id" | head -1)
+          if [ -z "$id" ]; then
             notes=".github/release-notes/$TAG.md"
-            if [ -f "$notes" ]; then
-              gh release create "$TAG" --draft --title "Tachyon ${TAG#v}" --notes-file "$notes"
-            else
-              gh release create "$TAG" --draft --title "Tachyon ${TAG#v}" --generate-notes
-            fi
+            [ -f "$notes" ] || echo "Release $TAG" > "$notes"
+            id=$(gh api -X POST "repos/$REPO/releases" \
+              -f tag_name="$TAG" -f name="Tachyon ${TAG#v}" -F draft=true \
+              -f body="$(cat "$notes")" --jq .id)
           fi
-          echo "id=$(gh api repos/${{ github.repository }}/releases --jq ".[] | select(.tag_name==\"$TAG\") | .id" | head -1)" >> "$GITHUB_OUTPUT"
+          if [ -z "$id" ]; then echo "::error::could not create or find release $TAG"; exit 1; fi
+          echo "release id: $id"
+          echo "id=$id" >> "$GITHUB_OUTPUT"
 
   build:
     name: ${{ matrix.name }}
@@ -108,4 +112,6 @@ jobs:
     steps:
       - env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release edit "$TAG" --repo ${{ github.repository }} --draft=false --latest
+          REPO: ${{ github.repository }}
+          ID: ${{ needs.draft.outputs.id }}
+        run: gh api -X PATCH "repos/$REPO/releases/$ID" -F draft=false -f make_latest=true --jq '.html_url'
