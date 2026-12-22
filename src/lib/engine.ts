@@ -5,7 +5,7 @@ import { ClashApi, type ConnectionsSnapshot } from "./clash";
 import { AUTO, buildConfig, buildTestConfig, CLASH_MODE, configErrorReason, offendingProfile, requiredRuleSets } from "./config";
 import { isTauri, listen, native, httpFetch, clipboardRead } from "./native";
 import { DEFAULT_SUB_INTERVAL, ruleSetUrls, type RuleSetRef } from "./presets";
-import { parseImport, parseSubInfo, parseUpdateInterval, subscriptionLink } from "./subscription";
+import { parseImport, parsePaste, parseSubInfo, parseUpdateInterval } from "./subscription";
 import {
   activeGroup, autoAvailable, autoId, autoNow, broken, brokenReason, bumpConfig, configVersion, data, findProfile, flushSaves, groupById,
   groupOfProfile, history, HISTORY, isAuto, loadState, logMark, logsSince, mutateData, outboundKey, platform, pushLog, runningGroup,
@@ -13,7 +13,7 @@ import {
   setLatency, setMemory, setPlatform, setRunningGroup, setRunningInbound, setRunningTun, setRunningVersion, setSettings, setSpeed,
   setStartedAt, setStatus, setTesting, setTotals, settings, setUpdatingGroups, status, testing, updatingGroups,
 } from "./store";
-import type { Group, Mode, Profile, RouteRule } from "./types";
+import type { Group, Mode, Profile, RouteRule, Settings } from "./types";
 import { allTranslations, t } from "./i18n";
 import { setPage, setTunDialog, toast, tunDialog } from "./ui";
 import { pool, sleep, uid } from "./util";
@@ -223,7 +223,7 @@ const lastErrorSince = (mark: number, levels = ["fatal", "panic", "error"]) => l
 const exitText = (code: number | null | undefined) => (code == null ? t("sing-box was killed from outside") : `${t("sing-box exited with code")} ${code}`);
 
 /** The server connect() would use. A deleted selection falls back to the first server. */
-function resolveSelection(): { group: Group; id: string } | null {
+function resolveSelection(): Selection | null {
   const id = settings.selectedProfile;
   const group = groupOfProfile(id);
   if (group && (!isAuto(id) || autoAvailable(group))) return { group, id };
@@ -232,17 +232,19 @@ function resolveSelection(): { group: Group; id: string } | null {
   return first ? { group: fallback!, id: first.id } : null;
 }
 
-export function buildCurrent(api: { port: number; secret: string }, skip?: ReadonlySet<string>) {
-  const sel = resolveSelection();
+type Selection = { group: Group; id: string };
+
+/** `sel` and `s` stay fixed during one connect, whatever is changed in the UI meanwhile. */
+export function buildCurrent(api: { port: number; secret: string }, sel: Selection | null = resolveSelection(), s: Settings = settings, skip?: ReadonlySet<string>) {
   if (!sel) throw new Error(t("No servers yet"));
   return buildConfig({
-    settings,
+    settings: s,
     routing: data.routing,
     profiles: sel.group.profiles,
     lookup: findProfile,
     selected: isAuto(sel.id) ? AUTO : sel.id,
     skip,
-    tun: settings.tun,
+    tun: s.tun,
     api,
     ruleSetPath,
     platform: platform(),
@@ -330,8 +332,11 @@ export async function connect(): Promise<void> {
   const guard = () => {
     if (!alive()) throw CANCELLED;
   };
-  const tun = settings.tun;
-  const inbound = { port: settings.mixedPort, user: settings.authUser, pass: settings.authPass };
+  // What this core runs with. Later changes show up as "Restart to apply changes".
+  const s = { ...unwrap(settings) };
+  const version = configVersion();
+  const tun = s.tun;
+  const inbound = { port: s.mixedPort, user: s.authUser, pass: s.authPass };
   let id = 0;
   setStatus("starting");
   setLastError("");
@@ -352,7 +357,6 @@ export async function connect(): Promise<void> {
     guard();
 
     const secret = uid(24);
-    const version = configVersion();
     const known = brokenIds();
     let skip = known;
     let config: any;
@@ -360,7 +364,7 @@ export async function connect(): Promise<void> {
     for (;;) {
       const port = await native.randomPort();
       guard();
-      config = buildCurrent({ port, secret }, skip);
+      config = buildCurrent({ port, secret }, sel, s, skip);
       mark = logMark();
       id = await native.coreStart(JSON.stringify(config), tun);
       guard();
@@ -377,7 +381,7 @@ export async function connect(): Promise<void> {
       markBroken(bad, msg);
       // `check` finds the others quickly, but not everything: some only fail on start (a
       // malformed WireGuard key), and those come back here one by one.
-      skip = await excludeBroken((s) => buildCurrent({ port, secret }, s), new Set([...skip, bad.id]), sel.id);
+      skip = await excludeBroken((without) => buildCurrent({ port, secret }, sel, s, without), new Set([...skip, bad.id]), sel.id);
       guard();
     }
 
@@ -417,7 +421,7 @@ export async function connect(): Promise<void> {
   } catch (e: any) {
     if (id) await native.coreStop(id).catch(() => {});
     if (e === CANCELLED || !alive()) return;
-    if (proxyOn) await applySystemProxy(false).catch(() => {});
+    await releaseProxy();
     resetRuntime();
     const msg = t(errorText(e));
     if (msg.includes("privilege-required") || msg.includes("admin-required")) {
@@ -449,7 +453,7 @@ export async function disconnect() {
   const mine = ++session;
   setStatus("stopping");
   stopStreams();
-  if (proxyOn) await applySystemProxy(false).catch(() => {});
+  await releaseProxy();
   await native.coreStop().catch(() => {});
   if (mine !== session) return;
   resetRuntime();
@@ -477,7 +481,7 @@ async function onCrash(code: number | null) {
   setStatus("error");
   if (retry) toast("warn", t("Core stopped unexpectedly, reconnecting…"), msg);
   else toast("error", t("Core stopped unexpectedly"), msg, { label: t("Reconnect"), run: () => connect() }, 20000);
-  if (proxyOn) await applySystemProxy(false).catch(() => {});
+  await releaseProxy();
   if (retry) {
     await sleep(500);
     if (mine === session) await connect();
@@ -618,6 +622,11 @@ async function applySystemProxy(on: boolean) {
   proxyOn = on;
   if (on) await native.sysproxySet("127.0.0.1", runningInbound()?.port ?? settings.mixedPort, unwrap(settings.bypass));
   else await native.sysproxyClear();
+}
+
+/** Give the system proxy back. The shell keeps the old settings until this worked, and retries on exit. */
+async function releaseProxy() {
+  if (proxyOn) await applySystemProxy(false).catch((e) => toast("error", t("Could not restore the system proxy"), errorText(e), undefined, 15000));
 }
 
 export async function setSystemProxy(on: boolean) {
@@ -940,21 +949,11 @@ export async function addSubscription(url: string, opts: { name?: string; ua?: s
 
 /** Import share links, configs and subscription URLs in any mix. */
 export function importText(text: string, gid = settings.selectedGroup): { added: number; skipped: number; subscriptions: number } {
-  const subs: { url: string; name: string }[] = [];
-  const rest = text
-    .trim()
-    .split(/\r?\n/)
-    .filter((line) => {
-      const sub = subscriptionLink(line);
-      if (sub) subs.push(sub);
-      return !sub;
-    })
-    .join("\n");
+  const { subscriptions: subs, result: r } = parsePaste(text);
   void (async () => {
     for (const s of subs) await addSubscription(s.url, { name: s.name });
   })();
 
-  const r = parseImport(rest);
   if (r.profiles.length) {
     const wanted = groupById(gid);
     let targetId = (wanted && !wanted.url ? wanted : data.groups.find((g) => !g.url))?.id;
@@ -1039,11 +1038,14 @@ export function sortGroup(gid: string, by: "latency" | "name") {
   }, false);
 }
 
-/** Turning Auto off while it is selected would leave nothing selected. */
-export function setAutoSelect(on: boolean) {
-  setSettings({ autoSelect: on }, true);
+/** Turning Auto off while it is selected: stay on the server it was using. */
+export async function setAutoSelect(on: boolean) {
   const id = settings.selectedProfile;
-  if (!on && isAuto(id)) setSettings({ selectedProfile: groupOfProfile(id)?.profiles[0]?.id ?? "" });
+  setSettings({ autoSelect: on }, true);
+  if (on || !isAuto(id)) return;
+  const next = findProfile(autoNow()) ?? groupOfProfile(id)?.profiles.find((p) => !brokenReason(p));
+  if (next) await selectProfile(next.id);
+  else setSettings({ selectedProfile: "" });
 }
 
 export { autoId };

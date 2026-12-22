@@ -36,7 +36,9 @@ export function parseURI(raw: string): ParsedURI {
     rest = rest.slice(0, q);
   }
   let userinfo = "";
-  const at = rest.lastIndexOf("@");
+  // Web addresses may have an "@" in their path; share links may have a "/" in their password.
+  const end = /^https?$/.test(scheme) ? rest.indexOf("/") : -1;
+  const at = rest.lastIndexOf("@", end < 0 ? undefined : end);
   if (at >= 0) {
     userinfo = rest.slice(0, at);
     rest = rest.slice(at + 1);

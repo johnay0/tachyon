@@ -159,7 +159,10 @@ function clashTls(p: any, forceOn = false): any {
   const tls: any = { enabled: true };
   const sni = p.servername ?? p.sni;
   if (sni) tls.server_name = sni;
-  if (p["skip-cert-verify"]) tls.insecure = true;
+  // Clash pins the whole certificate, which sing-box cannot do. As with Hysteria2 links, a
+  // server that relies on a pin must not end up accepting any certificate.
+  const pinned = /^([0-9a-f]{2}:?){32}$/i.test(String(p.fingerprint ?? ""));
+  if (p["skip-cert-verify"] && !pinned) tls.insecure = true;
   if (Array.isArray(p.alpn) && p.alpn.length) tls.alpn = p.alpn;
   const fp = utlsFingerprint(p["client-fingerprint"]);
   if (p["reality-opts"]) {
@@ -408,4 +411,23 @@ export function subscriptionLink(line: string): { url: string; name: string } | 
     return isWeb(u.params.url ?? "") ? { url: u.params.url, name: u.params.name || u.name } : null;
   }
   return null;
+}
+
+/**
+ * Pasted text: share links, whole configs and subscription links in any mix. Next to
+ * servers, a plain web address is most likely a channel or a website, not a subscription.
+ */
+export function parsePaste(text: string): { subscriptions: { url: string; name: string }[]; result: ParseResult } {
+  const subscriptions: { url: string; name: string }[] = [];
+  const web: { url: string; name: string }[] = [];
+  const rest: string[] = [];
+  for (const line of text.trim().split(/\r?\n/)) {
+    const sub = subscriptionLink(line);
+    if (!sub) rest.push(line);
+    else (/^https?:/i.test(line.trim()) ? web : subscriptions).push(sub);
+  }
+  const result = parseImport(rest.join("\n"));
+  if (result.profiles.length || subscriptions.length) result.skipped.push(...web.map((w) => ({ line: w.url, reason: "a web address, not a proxy link" })));
+  else subscriptions.push(...web);
+  return { subscriptions, result };
 }

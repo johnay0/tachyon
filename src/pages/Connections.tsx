@@ -1,7 +1,7 @@
 import { createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 import { Icon } from "../components/Icon";
 import { openMenu, type MenuItem } from "../components/ui";
-import { connections, findProfile, status } from "../lib/store";
+import { connections, findProfile, platform, status } from "../lib/store";
 import { addQuickRule, clash } from "../lib/engine";
 import { t } from "../lib/i18n";
 import { clipboardWrite } from "../lib/native";
@@ -12,7 +12,11 @@ import type { Connection } from "../lib/types";
 type Key = "host" | "process" | "chain" | "download" | "upload" | "time";
 
 const host = (c: Connection) => `${c.metadata.host || c.metadata.destinationIP}:${c.metadata.destinationPort}`;
-const proc = (c: Connection) => (c.metadata.processPath ?? "").split(/[\\/]/).pop() ?? "";
+/** Program name. On Linux sing-box appends the user: "/usr/bin/curl (john)". */
+const proc = (c: Connection) => {
+  const path = c.metadata.processPath ?? "";
+  return (platform() === "linux" ? path.replace(/ \([^()]*\)$/, "") : path).split(/[\\/]/).pop() ?? "";
+};
 const chainName = (c: Connection) => {
   const tag = c.chains?.[0] ?? "";
   const p = findProfile(tag.split("~")[0]);

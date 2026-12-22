@@ -133,6 +133,16 @@ interface Compiled {
 const MATCHER_ALIAS: Record<string, string> = { full: "domain", domain_suffix: "suffix", regexp: "regex", cidr: "ip" };
 const MATCHER_KINDS = new Set(["domain", "suffix", "keyword", "regex", "ip", "geosite", "geoip", "ruleset", "process", "path", "port", "network", "protocol"]);
 
+/** sing-box uses Go's regular expressions: inline flags are fine, lookaround and backreferences are not. */
+function isGoRegex(re: string): boolean {
+  if (/\(\?<?[=!]|\\[1-9]/.test(re)) return false;
+  try {
+    return !!new RegExp(re.replace(/\(\?[imsU-]+\)/g, "").replace(/\(\?[imsU-]+:/g, "(?:").replace(/\(\?P</g, "(?<"));
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Split one matcher line into kind and value. Things people paste without a prefix are
  * understood too: `example.com`, `*.example.com`, `1.1.1.1`, `10.0.0.0/8`, a page URL or
@@ -149,13 +159,14 @@ export function parseMatcher(raw: string): { kind: string; val: string } | null 
     return isIP(host) ? { kind: "ip", val: host } : { kind: "suffix", val: domain(host) };
   }
   const i = line.indexOf(":");
-  if (i < 0) return { kind: "suffix", val: domain(line) };
+  if (i < 0) return { kind: /^[\d.]+(\/|$)/.test(line) ? "unknown" : "suffix", val: domain(line) }; // "10.0.0.300"
   const prefix = line.slice(0, i).trim().toLowerCase();
   const kind = MATCHER_ALIAS[prefix] ?? prefix;
   const val = line.slice(i + 1).trim();
   if (!MATCHER_KINDS.has(kind) || !val) return { kind: "unknown", val: line };
   if (kind === "ip" && val !== "private" && !isCidr(val)) return { kind: "unknown", val: line };
-  if (kind === "port" && !/^(\d+|\d*[-:]\d+|\d+[-:]\d*)$/.test(val)) return { kind: "unknown", val: line };
+  if (kind === "port" && (!/^(\d+|\d*[-:]\d+|\d+[-:]\d*)$/.test(val) || val.split(/[-:]/).some((n) => Number(n) > 65535))) return { kind: "unknown", val: line };
+  if (kind === "regex" && !isGoRegex(val)) return { kind: "unknown", val: line };
   if (kind === "suffix") return { kind, val: domain(val) };
   return { kind, val: kind === "domain" || kind === "keyword" ? val.toLowerCase() : val };
 }

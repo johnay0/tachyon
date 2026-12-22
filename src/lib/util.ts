@@ -146,7 +146,15 @@ export function isIP(host: string): boolean {
 
 /** A bare IPv4/IPv6 address, optionally with a prefix length. */
 export function isCidr(s: string): boolean {
-  return /^(\d{1,3}(\.\d{1,3}){3}|[0-9a-f]*:[0-9a-f:.]*:[0-9a-f:.]*)(\/\d{1,3})?$/i.test(s);
+  const m = s.match(/^(?:(\d{1,3}(?:\.\d{1,3}){3})|([0-9a-f:.]*:[0-9a-f:.]*))(?:\/(\d{1,3}))?$/i);
+  if (!m) return false;
+  if (Number(m[3] ?? 0) > (m[1] ? 32 : 128)) return false;
+  if (m[1]) return m[1].split(".").every((n) => Number(n) <= 255 && !/^0\d/.test(n));
+  try {
+    return !!new URL(`http://[${m[2]}]/`);
+  } catch {
+    return false;
+  }
 }
 
 export function splitList(s: string | undefined | null): string[] {

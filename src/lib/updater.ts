@@ -43,11 +43,10 @@ export async function checkForUpdate(silent: boolean) {
 }
 
 export async function installUpdate() {
-  const update = pending;
-  if (!update || updateProgress() !== null) return;
+  if (!pending || updateProgress() !== null) return;
   const ok = await confirmDialog({
-    title: `${t("Update to")} ${update.version}`,
-    body: (update.body || t("A new version is available.")).slice(0, 900),
+    title: `${t("Update to")} ${pending.version}`,
+    body: (pending.body || t("A new version is available.")).slice(0, 900),
     confirm: t("Install & restart"),
   });
   if (!ok) return;
@@ -56,6 +55,8 @@ export async function installUpdate() {
     let size = 0;
     let got = 0;
     setUpdateProgress(0);
+    // An update remembers the route it was found through, which may be gone by now.
+    const update = (await find()) ?? pending;
     await update.download((e) => {
       if (e.event === "Started") size = e.data.contentLength ?? 0;
       else if (e.event === "Progress" && size) setUpdateProgress(Math.min(100, Math.round(((got += e.data.chunkLength) / size) * 100)));

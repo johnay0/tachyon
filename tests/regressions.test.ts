@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { AUTO, buildConfig, buildTestConfig, configErrorReason, isDnsAddress, offendingProfile, parseMatcher, requiredRuleSets } from "../src/lib/config";
 import { parseLink, toLink, utlsFingerprint } from "../src/lib/links";
 import { DEFAULT_ROUTING, DEFAULT_SETTINGS, ruleSetFor, ruleSetUrls } from "../src/lib/presets";
-import { parseImport, parseSubInfo, stripJsonComments, subscriptionLink } from "../src/lib/subscription";
+import { parseImport, parsePaste, parseSubInfo, stripJsonComments, subscriptionLink } from "../src/lib/subscription";
 import type { Profile, RouteRule, Routing } from "../src/lib/types";
 import { b64encode } from "../src/lib/util";
 import { check, haveCore } from "./core-bin";
@@ -122,9 +122,26 @@ describe("rules", () => {
       ["sufix:example.com", "unknown", "sufix:example.com"],
       ["ip:example.com", "unknown", "ip:example.com"],
       ["port:http", "unknown", "port:http"],
+      // sing-box refuses the whole config over any of these
+      ["10.0.0.300", "unknown", "10.0.0.300"],
+      ["10.0.0.0/33", "unknown", "10.0.0.0/33"],
+      ["ip:fe80::/200", "unknown", "ip:fe80::/200"],
+      ["ip:1:2:3", "unknown", "ip:1:2:3"],
+      ["port:70000", "unknown", "port:70000"],
+      ["regex:(", "unknown", "regex:("],
+      ["regex:^(?!www)", "unknown", "regex:^(?!www)"],
+      ["regex:(?i)^ads?\\.", "regex", "(?i)^ads?\\."],
+      ["163.com", "suffix", "163.com"],
+      ["360", "unknown", "360"],
     ];
     for (const [line, kind, val] of cases) expect(parseMatcher(line), line).toEqual({ kind, val });
     expect(parseMatcher("# note")).toBeNull();
+  });
+
+  it.runIf(haveCore)("whatever passes the editor passes sing-box", () => {
+    const lines = ["1.1.1.1", "::1", "2001:db8::/32", "::ffff:1.2.3.4", "ip:0.0.0.0/0", "port:0-65535", "port::1024", "port:1024:", "regex:(?i)^ads?\\.", "regex:(?P<x>a)\\d+$", "keyword:a", "*.b.c"];
+    for (const l of lines) expect(parseMatcher(l)?.kind, l).not.toBe("unknown");
+    check(build([ss("a")], { routing: withRules(...lines.map((l) => ({ match: [l] }))) }));
   });
 
   it("matches a bare IP by address, not as a domain", () => {
@@ -253,6 +270,30 @@ proxies:
 
   it("survives a malformed file name header", () => {
     expect(parseSubInfo(new Headers({ "content-disposition": 'attachment; filename="100%.yaml"' })).title).toBe("100%");
+  });
+
+  it("does not mistake an @ in a web address for a login", () => {
+    const url = "https://cdn.jsdelivr.net/gh/user/repo@main/sub.txt";
+    expect(subscriptionLink(url)).toEqual({ url, name: "" });
+    expect(() => parseLink("https://www.youtube.com/@chan")).toThrow();
+    expect(parseLink("https://user:pw@h.example:8443#x").outbound).toMatchObject({ username: "user", password: "pw", server: "h.example" });
+  });
+
+  it("tells a channel link next to servers from a subscription", () => {
+    const mixed = parsePaste(`${LINKS.trojanPlain}\nhttps://t.me/mychannel`);
+    expect(mixed.subscriptions).toEqual([]);
+    expect(mixed.result.profiles).toHaveLength(1);
+    expect(mixed.result.skipped).toHaveLength(1);
+    expect(parsePaste("https://example.com/sub").subscriptions).toHaveLength(1);
+    const both = parsePaste(`${LINKS.trojanPlain}\nclash://install-config?url=${encodeURIComponent("https://example.com/sub")}`);
+    expect([both.subscriptions.length, both.result.profiles.length]).toEqual([1, 1]);
+  });
+
+  it("keeps certificate checks on when Clash relied on a pin", () => {
+    const tls = (extra: string) => parseImport(`proxies:\n  - { name: a, type: hysteria2, server: 1.2.3.4, port: 443, password: x, skip-cert-verify: true${extra} }`).profiles[0].outbound.tls;
+    expect(tls(`, fingerprint: "${"AB:".repeat(31)}AB"`)).toEqual({ enabled: true });
+    expect(tls("")).toEqual({ enabled: true, insecure: true });
+    expect(tls(", fingerprint: chrome")).toEqual({ enabled: true, insecure: true });
   });
 
   it("recognizes subscription links", () => {

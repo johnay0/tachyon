@@ -62,12 +62,15 @@ pub fn set(host: &str, port: u16, bypass: &[String]) -> Result<(), String> {
 }
 
 pub fn clear() -> Result<(), String> {
-    let r = match saved().take() {
-        Some(s) => imp::restore(&s),
-        None => imp::clear(),
-    };
+    let mut saved = saved();
+    match saved.as_ref() {
+        Some(s) => imp::restore(s)?,
+        None => imp::clear()?,
+    }
+    // Only forget the old settings once they are back; otherwise the exit cleanup tries again.
+    *saved = None;
     SET_BY_US.store(false, Ordering::SeqCst);
-    r
+    Ok(())
 }
 
 pub fn get() -> Current {
@@ -326,17 +329,23 @@ mod imp {
         // Services that appeared in the meantime were never ours to begin with, but
         // a proxy set on them by a later `set` still has to go: switch all off first.
         clear()?;
-        for svc in &snap.0 {
-            for (cur, (_, set, _)) in svc.proxies.iter().zip(KINDS) {
-                if cur.enabled {
-                    run(NS, &[set, &svc.name, &cur.host, &cur.port.to_string()]);
+        let present = services();
+        let mut ok = true;
+        for svc in snap.0.iter().filter(|s| present.contains(&s.name)) {
+            for (cur, (_, set, state)) in svc.proxies.iter().zip(KINDS) {
+                if cur.host.is_empty() {
+                    continue;
+                }
+                ok &= run(NS, &[set, &svc.name, &cur.host, &cur.port.to_string()]);
+                if !cur.enabled {
+                    ok &= run(NS, &[state, &svc.name, "off"]); // setting a proxy also enables it
                 }
             }
             if let Some(list) = &svc.bypass {
                 set_bypass(&svc.name, list);
             }
         }
-        Ok(())
+        if ok { Ok(()) } else { Err("networksetup did not accept the previous proxy settings".into()) }
     }
 
     pub fn set(host: &str, port: u16, bypass: &[String]) -> Result<(), String> {
