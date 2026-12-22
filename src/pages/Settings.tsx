@@ -5,8 +5,8 @@ import { coreVersion, dataDir, platform, setSettings, settings, status } from ".
 import { ACCENTS, APP_VERSION, DEFAULT_SETTINGS, UA_PRESETS } from "../lib/presets";
 import { LANGS, t } from "../lib/i18n";
 import { autostart, clipboardWrite, isTauri, native, openPath, openUrl } from "../lib/native";
-import { buildCurrent } from "../lib/engine";
-import { checkForUpdate } from "../lib/updater";
+import { buildCurrent, proxyUrl, setAutoSelect, setBypass } from "../lib/engine";
+import { checkForUpdate, updateProgress } from "../lib/updater";
 import { toast } from "../lib/ui";
 import { splitList } from "../lib/util";
 
@@ -18,13 +18,24 @@ export default function Settings() {
 
   const copyConfig = async () => {
     try {
-      const { config } = buildCurrent({ port: 9090, secret: "<secret>" });
+      const config = buildCurrent({ port: 9090, secret: "<secret>" });
       await clipboardWrite(JSON.stringify(config, null, 2));
       toast("success", t("Generated config copied"), t("Paste it into a file to inspect or run it with sing-box directly."));
     } catch (e: any) {
       toast("error", t("Could not build config"), String(e?.message ?? e));
     }
   };
+
+  const copyShellCommand = async () => {
+    const url = proxyUrl();
+    await clipboardWrite(
+      platform() === "windows"
+        ? `$env:HTTP_PROXY="${url}"; $env:HTTPS_PROXY="${url}"`
+        : `export http_proxy="${url}" https_proxy="${url}" all_proxy="${url.replace(/^http/, "socks5h")}"`,
+    );
+    toast("success", t("Copied to clipboard"), t("Paste it into a terminal to send its programs through the proxy."));
+  };
+  const open = (p: Promise<unknown>) => p.catch((e) => toast("error", t("Could not open it"), String(e?.message ?? e)));
 
   return (
     <div class="content fade-in">
@@ -118,7 +129,7 @@ export default function Settings() {
               <NumberInput value={settings.testConcurrency} min={1} max={128} onChange={(v) => setSettings({ testConcurrency: v })} />
             </Setting>
             <Setting title={t("Auto option")} desc={t("Adds “Auto” — always the fastest server of the group")}>
-              <Switch on={settings.autoSelect} onChange={(v) => setSettings({ autoSelect: v }, true)} />
+              <Switch on={settings.autoSelect} onChange={setAutoSelect} />
             </Setting>
             <Setting title={t("Drop connections on switch")} desc={t("Existing connections move to the new server immediately")}>
               <Switch on={settings.closeOnSwitch} onChange={(v) => setSettings({ closeOnSwitch: v }, true)} />
@@ -161,7 +172,13 @@ export default function Settings() {
             </Setting>
             <div class="field" style={{ "margin-top": "10px" }}>
               <label>{t("System proxy bypass")}</label>
-              <input class="input mono" value={settings.bypass.join(", ")} onChange={(e) => setSettings({ bypass: splitList(e.currentTarget.value) })} />
+              <input class="input mono" value={settings.bypass.join(", ")} onChange={(e) => setBypass(splitList(e.currentTarget.value))} />
+            </div>
+            <div class="row wrap" style={{ "margin-top": "12px" }}>
+              <button class="btn sm" onClick={copyShellCommand}>
+                <Icon name="terminal" size={14} />
+                {t("Copy terminal command")}
+              </button>
             </div>
           </div>
 
@@ -210,7 +227,7 @@ export default function Settings() {
                 <Icon name="file" size={14} />
                 {t("Copy generated config")}
               </button>
-              <button class="btn sm" disabled={!isTauri} onClick={() => openPath(dataDir())}>
+              <button class="btn sm" disabled={!isTauri} onClick={() => open(openPath(dataDir()))}>
                 <Icon name="folder" size={14} />
                 {t("Open data folder")}
               </button>
@@ -236,7 +253,7 @@ export default function Settings() {
             <div class="row wrap" style={{ "margin-top": "12px", gap: "8px" }}>
               <button
                 class="btn sm primary"
-                disabled={checking() || !isTauri}
+                disabled={checking() || updateProgress() !== null || !isTauri}
                 onClick={async () => {
                   setChecking(true);
                   await checkForUpdate(false);
@@ -244,9 +261,9 @@ export default function Settings() {
                 }}
               >
                 <Icon name="refresh" size={14} class={checking() ? "spin" : ""} />
-                {t("Check for updates")}
+                {updateProgress() !== null ? `${t("Downloading update…")} ${updateProgress()}%` : t("Check for updates")}
               </button>
-              <button class="btn sm" onClick={() => openUrl(REPO_URL)}>
+              <button class="btn sm" onClick={() => open(openUrl(REPO_URL))}>
                 <Icon name="github" size={14} />
                 GitHub
               </button>

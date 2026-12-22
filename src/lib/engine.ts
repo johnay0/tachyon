@@ -1,31 +1,38 @@
 // The engine: owns the sing-box lifecycle and every side effect around it.
 import { batch, createEffect, on } from "solid-js";
+import { unwrap } from "solid-js/store";
 import { ClashApi, type ConnectionsSnapshot } from "./clash";
-import { buildConfig, buildTestConfig, CLASH_MODE, requiredRuleSets } from "./config";
-import { isTauri, listen, native, httpFetch } from "./native";
-import type { RuleSetRef } from "./presets";
-import { parseImport, parseSubInfo, parseUpdateInterval } from "./subscription";
+import { AUTO, buildConfig, buildTestConfig, CLASH_MODE, configErrorReason, offendingProfile, requiredRuleSets } from "./config";
+import { isTauri, listen, native, httpFetch, clipboardRead } from "./native";
+import { DEFAULT_SUB_INTERVAL, ruleSetUrls, type RuleSetRef } from "./presets";
+import { parseImport, parsePaste, parseSubInfo, parseUpdateInterval } from "./subscription";
 import {
-  activeGroup, bumpConfig, configVersion, data, findProfile, flushSaves, groupById, groupOfProfile, history, HISTORY,
-  loadState, mutateData, pushLog, runningGroup, setConnections, setCoreVersion, setDataDir, setExitInfo, setExitLoading,
-  setHistory, setLastError, setLatency, setMemory, setPlatform, setRunningGroup, setRunningTun, setRunningVersion,
-  setSettings, setSpeed, setStartedAt, setStatus, setTesting, setTotals, settings, setUpdatingGroups, status, testing,
-  platform, logs, updatingGroups,
+  activeGroup, autoAvailable, autoId, autoNow, broken, brokenReason, bumpConfig, configVersion, data, findProfile, flushSaves, groupById,
+  groupOfProfile, history, HISTORY, isAuto, loadState, logMark, logsSince, mutateData, outboundKey, platform, pushLog, runningGroup,
+  runningInbound, setAutoNow, setBroken, setConnections, setCoreVersion, setDataDir, setExitInfo, setExitLoading, setHistory, setLastError,
+  setLatency, setMemory, setPlatform, setRunningGroup, setRunningInbound, setRunningTun, setRunningVersion, setSettings, setSpeed,
+  setStartedAt, setStatus, setTesting, setTotals, settings, setUpdatingGroups, status, testing, updatingGroups,
 } from "./store";
-import type { Group, Mode, Profile } from "./types";
-import { t } from "./i18n";
-import { setTunDialog, toast } from "./ui";
-import { pool, uid } from "./util";
+import type { Group, Mode, Profile, RouteRule, Settings } from "./types";
+import { allTranslations, t } from "./i18n";
+import { setPage, setTunDialog, toast, tunDialog } from "./ui";
+import { pool, sleep, uid } from "./util";
 
 let api: ClashApi | null = null;
 let closers: (() => void)[] = [];
 let coreId = 0;
-let exited = false;
+/** Bumped by every connect, disconnect and crash. Async work holding an older number must stop. */
+let session = 0;
+/** Exit codes by run id. Events can arrive before the id of a run is known here. */
+const exits = new Map<number, number | null>();
+let crashes: number[] = [];
+let proxyOn = false;
 let runningTags = new Set<string>();
-let ruleFiles = new Map<string, string>(); // tag -> path
-const startLogMark = { seq: 0 };
+let ruleFiles = new Map<string, { path: string; modified: number }>();
 
 export const clash = () => api;
+
+const errorText = (e: any) => String(e?.message ?? e);
 
 // ───────────────────────────── init ─────────────────────────────
 
@@ -35,63 +42,86 @@ export async function init() {
     setPlatform(paths.os);
     setDataDir(paths.data);
   }
-  await loadState();
+  const recovered = await loadState();
+  if (recovered.length) toast("warn", t("Restored from a backup"), t("A settings file was damaged, so the last good copy is in use. Check your servers and rules."), undefined, 15000);
   native.coreVersion().then(setCoreVersion).catch(() => setCoreVersion("?"));
   await refreshRuleFiles();
 
   await listen<{ kind: string; id: number; lines: string[] }>("core-log", (e) => {
     if (e.kind === "main") for (const l of e.lines) pushLog(l);
+    else testerError = e.lines.filter((l) => l.includes("FATAL")).at(-1) ?? testerError;
   });
   await listen<{ kind: string; id: number; code: number | null }>("core-exit", (e) => {
-    if (e.kind !== "main" || e.id !== coreId) return;
-    exited = true;
-    if (status() === "running") onCrash(e.code);
+    exits.set(e.id, e.code);
+    if (exits.size > 64) exits.delete(exits.keys().next().value!);
+    if (e.kind === "main" && e.id === coreId && status() === "running") onCrash(e.code);
   });
-  await listen<string>("tray-action", (id) => {
-    if (id === "toggle") toggle();
-    else if (id === "sysproxy") setSystemProxy(!settings.systemProxy);
-    else if (id === "tun") setTun(!settings.tun);
-  });
+  await listen<string>("tray-action", onTrayAction);
 
   native.setCloseToTray(settings.closeToTray).catch(() => {});
 
-  // A previous crash may have left the OS pointing at our dead port.
-  if (isTauri) {
-    native
-      .sysproxyGet()
-      .then((cur) => {
-        if (cur.enabled && cur.port === settings.mixedPort && /^(127\.0\.0\.1|localhost)$/.test(cur.host)) native.sysproxyClear();
-      })
-      .catch(() => {});
-  }
-
   // Tray mirrors state.
   createEffect(
-    on([status, () => settings.systemProxy, () => settings.tun, () => settings.selectedProfile, () => settings.lang], () => syncTray()),
+    on([status, () => settings.systemProxy, () => settings.tun, () => settings.mode, () => settings.selectedProfile, () => settings.lang], () => syncTray()),
   );
 
-  // Periodic subscription refresh.
+  // Periodic subscription and rule-set refresh.
   setInterval(autoUpdateSubscriptions, 60_000);
   setTimeout(autoUpdateSubscriptions, 8_000);
+  setInterval(autoUpdateRuleSets, 6 * 3600_000);
+  setTimeout(autoUpdateRuleSets, 60_000);
 
-  if (settings.autoConnect && settings.selectedProfile) setTimeout(() => connect(), 300);
-  setTimeout(() => import("./updater").then((u) => u.checkForUpdate(true)), 15_000);
+  // Runs before connecting, or it could undo what connecting just set.
+  void clearStaleProxy().then(() => {
+    const resume = settings.resume;
+    if (resume) setSettings({ resume: false });
+    if (settings.selectedProfile && (resume || settings.autoConnect)) connect();
+  });
 }
+
+/** A previous crash may have left the OS pointing at our dead port. */
+async function clearStaleProxy() {
+  if (!isTauri) return;
+  try {
+    const cur = await native.sysproxyGet();
+    if (cur.enabled && cur.port === settings.mixedPort && /^(127\.0\.0\.1|localhost)$/.test(cur.host)) await native.sysproxyClear();
+  } catch {}
+}
+
+async function onTrayAction(id: string) {
+  if (id === "toggle") await toggle();
+  else if (id === "sysproxy") await setSystemProxy(!settings.systemProxy);
+  else if (id === "tun") await setTun(!settings.tun);
+  else if (id.startsWith("mode:")) await setMode(id.slice(5) as Mode);
+  // The OS flips menu check marks by itself, even when we did not change anything.
+  syncTray();
+  // Questions and errors are useless inside a hidden window.
+  if (tunDialog() || status() === "error" || !resolveSelection()) native.windowShow().catch(() => {});
+}
+
+export const profileName = (id: string) => (isAuto(id) ? t("Auto") : (findProfile(id)?.name ?? ""));
 
 function syncTray() {
   if (!isTauri) return;
-  const p = findProfile(settings.selectedProfile);
+  const name = profileName(settings.selectedProfile);
   const running = status() === "running";
   native
-    .trayUpdate(running, settings.systemProxy, settings.tun, running ? `Tachyon — ${p?.name ?? ""}` : "Tachyon", {
-      show: t("Show Tachyon"),
-      connect: t("Connect"),
-      disconnect: t("Disconnect"),
-      sysproxy: t("System Proxy"),
-      tun: t("TUN Mode"),
-      quit: t("Quit"),
-      status: running ? `● ${p?.name ?? t("Connected")}` : `○ ${t("Not connected")}`,
-    })
+    .trayUpdate(
+      { connected: running, sysproxy: settings.systemProxy, tun: settings.tun, mode: settings.mode, tooltip: running && name ? `Tachyon — ${name}` : "Tachyon" },
+      {
+        show: t("Show Tachyon"),
+        connect: t("Connect"),
+        disconnect: t("Disconnect"),
+        sysproxy: t("System Proxy"),
+        tun: t("TUN Mode"),
+        mode: t("Mode"),
+        rule: t("Rule"),
+        global: t("Global"),
+        direct: t("Direct"),
+        quit: t("Quit"),
+        status: running ? `● ${name || t("Connected")}` : `○ ${t("Not connected")}`,
+      },
+    )
     .catch(() => {});
 }
 
@@ -100,200 +130,362 @@ function syncTray() {
 export async function refreshRuleFiles() {
   try {
     const list = await native.rulesList();
-    ruleFiles = new Map(list.map((f) => [f.tag, f.path]));
+    ruleFiles = new Map(list.map((f) => [f.tag, { path: f.path, modified: f.modified }]));
     return list;
   } catch {
     return [];
   }
 }
 
-const ruleSetPath = (ref: RuleSetRef) => ruleFiles.get(ref.tag) ?? (isTauri ? undefined : `/rules/${ref.tag}.srs`);
+const ruleSetPath = (ref: RuleSetRef) => ruleFiles.get(ref.tag)?.path ?? (isTauri ? undefined : `/rules/${ref.tag}.srs`);
 
-export async function downloadRuleSets(refs: RuleSetRef[], viaProxy: boolean): Promise<string[]> {
-  const failed: string[] = [];
-  const proxy = viaProxy && status() === "running" ? proxyUrl() : null;
+/** Download rule-sets, trying every mirror both ways. Returns the ones that failed. */
+async function downloadRuleSets(refs: RuleSetRef[], viaProxy: boolean): Promise<{ ref: RuleSetRef; error: string }[]> {
+  const failed: { ref: RuleSetRef; error: string }[] = [];
+  const proxy = status() === "running" ? proxyUrl() : null;
+  const routes = proxy === null ? [null] : viaProxy ? [proxy, null] : [null, proxy];
   await pool(refs, 4, async (ref) => {
-    try {
-      await native.rulesDownload(ref.url, ref.tag, proxy);
-    } catch (e: any) {
-      // retry once through the proxy / directly, whichever we did not try
-      try {
-        const alt = proxy ? null : status() === "running" ? proxyUrl() : null;
-        if (alt === proxy) throw e;
-        await native.rulesDownload(ref.url, ref.tag, alt);
-      } catch (e2: any) {
-        failed.push(`${ref.tag}: ${e2?.message ?? e2}`);
+    let error = "";
+    for (const via of routes)
+      for (const url of ruleSetUrls(ref, data.routing.mirror)) {
+        try {
+          await native.rulesDownload(url, ref.tag, via);
+          return;
+        } catch (e) {
+          error ||= errorText(e); // the preferred source explains it best
+        }
       }
-    }
+    failed.push({ ref, error });
   });
   await refreshRuleFiles();
   return failed;
 }
 
-async function ensureRuleSets() {
-  if (!isTauri) return;
-  const missing = requiredRuleSets(data.routing).filter((r) => !ruleFiles.has(r.tag));
-  if (!missing.length) return;
+const missingRuleSets = () => (isTauri ? requiredRuleSets(data.routing).filter((r) => !ruleFiles.has(r.tag)) : []);
+
+async function ensureRuleSets(): Promise<RuleSetRef[]> {
+  const missing = missingRuleSets();
+  if (!missing.length) return [];
   pushLog(`downloading ${missing.length} rule-set(s): ${missing.map((m) => m.tag).join(", ")}`);
-  const failed = await downloadRuleSets(missing, false);
-  if (failed.length) toast("warn", t("Some rule-sets could not be downloaded"), failed.join("\n") + `\n${t("Their rules are skipped until they are available.")}`);
+  return (await downloadRuleSets(missing, false)).map((f) => f.ref);
+}
+
+/** The network blocked these downloads before we were connected; now there is a proxy. */
+async function retryRuleSets(refs: RuleSetRef[]) {
+  const failed = await downloadRuleSets(refs, true);
+  if (failed.length) toast("warn", t("Some rule-sets could not be downloaded"), `${failed.map((f) => `${f.ref.tag}: ${f.error}`).join("\n")}\n${t("Their rules are skipped until they are available.")}`);
+  if (failed.length < refs.length) {
+    bumpConfig();
+    toast("info", t("Rule-sets downloaded"), t("Restart to use the rules that need them."), { label: t("Restart"), run: () => restart() }, 15000);
+  }
 }
 
 export async function updateAllRuleSets() {
   const refs = requiredRuleSets(data.routing);
   if (!refs.length) return toast("info", t("No rule-sets in use"));
+  const added = missingRuleSets().length;
   const failed = await downloadRuleSets(refs, true);
-  if (failed.length) toast("error", t("Rule-set update failed"), failed.join("\n"));
+  if (failed.length) toast("error", t("Rule-set update failed"), failed.map((f) => `${f.ref.tag}: ${f.error}`).join("\n"));
   else toast("success", t("Rule-sets updated"), `${refs.length} ${t("files")}`);
-  if (status() === "running") bumpConfig();
+  // sing-box reloads files it already uses on its own; only new ones need a restart.
+  if (status() === "running" && added > missingRuleSets().length) bumpConfig();
+}
+
+const RULE_SET_MAX_AGE = 7 * 86_400_000;
+
+async function autoUpdateRuleSets() {
+  if (!isTauri) return;
+  const old = requiredRuleSets(data.routing).filter((r) => {
+    const f = ruleFiles.get(r.tag);
+    return f && Date.now() - f.modified > RULE_SET_MAX_AGE;
+  });
+  if (!old.length) return;
+  const failed = await downloadRuleSets(old, true);
+  pushLog(`updated ${old.length - failed.length} of ${old.length} rule-set(s) older than a week`);
 }
 
 // ───────────────────────────── lifecycle ─────────────────────────────
 
-const proxyUrl = () =>
-  `http://${settings.authUser ? `${encodeURIComponent(settings.authUser)}:${encodeURIComponent(settings.authPass)}@` : ""}127.0.0.1:${settings.mixedPort}`;
+/** Our own local proxy, as the running core serves it. */
+export const proxyUrl = () => {
+  const { port, user, pass } = runningInbound() ?? { port: settings.mixedPort, user: settings.authUser, pass: settings.authPass };
+  return `http://${user ? `${encodeURIComponent(user)}:${encodeURIComponent(pass)}@` : ""}127.0.0.1:${port}`;
+};
 
-function mapConfigError(msg: string, config: any): string {
-  const m = msg.match(/(outbound|endpoint)s?\[(\d+)\]/);
-  if (!m) return msg;
-  const list = m[1] === "outbound" ? config.outbounds : config.endpoints;
-  const tag: string | undefined = list?.[parseInt(m[2], 10)]?.tag;
-  const p = tag ? findProfile(tag.split("~")[0]) : undefined;
-  return p ? `${t("Server")} “${p.name}”: ${msg.replace(/^.*?(outbound|endpoint)s?\[\d+\][:.]?\s*/, "")}` : msg;
+function describeConfigError(msg: string, config: any): string {
+  const p = findProfile(offendingProfile(msg, config) ?? "");
+  return p ? `${t("Server")} “${p.name}”: ${configErrorReason(msg)}` : msg;
 }
 
-export function buildCurrent(api: { port: number; secret: string }, tun = settings.tun) {
-  const group = groupOfProfile(settings.selectedProfile) ?? activeGroup();
-  if (!group) throw new Error(t("No servers yet"));
-  const { config, missing } = buildConfig({
-    settings,
+const lastErrorSince = (mark: number, levels = ["fatal", "panic", "error"]) => logsSince(mark).filter((l) => levels.includes(l.level)).at(-1)?.text;
+
+/** Without a code, something outside (the user, the OS running out of memory) killed it. */
+const exitText = (code: number | null | undefined) => (code == null ? t("sing-box was killed from outside") : `${t("sing-box exited with code")} ${code}`);
+
+/** The server connect() would use. A deleted selection falls back to the first server. */
+function resolveSelection(): Selection | null {
+  const id = settings.selectedProfile;
+  const group = groupOfProfile(id);
+  if (group && (!isAuto(id) || autoAvailable(group))) return { group, id };
+  const fallback = group?.profiles.length ? group : activeGroup();
+  const first = fallback?.profiles[0];
+  return first ? { group: fallback!, id: first.id } : null;
+}
+
+type Selection = { group: Group; id: string };
+
+/** `sel` and `s` stay fixed during one connect, whatever is changed in the UI meanwhile. */
+export function buildCurrent(api: { port: number; secret: string }, sel: Selection | null = resolveSelection(), s: Settings = settings, skip?: ReadonlySet<string>) {
+  if (!sel) throw new Error(t("No servers yet"));
+  return buildConfig({
+    settings: s,
     routing: data.routing,
-    profiles: group.profiles,
+    profiles: sel.group.profiles,
     lookup: findProfile,
-    selected: settings.selectedProfile,
-    tun,
+    selected: isAuto(sel.id) ? AUTO : sel.id,
+    skip,
+    tun: s.tun,
     api,
     ruleSetPath,
     platform: platform(),
-  });
-  return { config, missing, group };
+  }).config;
 }
 
-export async function connect() {
-  if (status() === "starting" || status() === "stopping" || status() === "running") return;
-  const group = groupOfProfile(settings.selectedProfile);
-  if (!group || !settings.selectedProfile) {
-    toast("warn", t("Pick a server first"), t("Import a share link or subscription on the Servers page."));
-    return;
-  }
-  setStatus("starting");
-  setLastError("");
-  try {
-    if (settings.tun && isTauri) {
-      const st = await native.tunStatus();
-      if (!st.granted) {
-        setStatus("idle");
-        setTunDialog(true);
-        return;
-      }
-    }
-    if (isTauri && !(await native.portFree(settings.mixedPort))) {
-      throw new Error(`${t("Port")} ${settings.mixedPort} ${t("is already in use. Change the mixed port in Settings.")}`);
-    }
-    await ensureRuleSets();
-    const port = await native.randomPort();
-    const secret = uid(24);
-    const version = configVersion();
-    const { config } = buildCurrent({ port, secret });
-    exited = false;
-    startLogMark.seq = logs().length;
+const brokenIds = () =>
+  new Set(
+    [...broken().keys()].filter((id) => {
+      const p = findProfile(id);
+      return p && brokenReason(p);
+    }),
+  );
+
+function markBroken(p: Profile, msg: string) {
+  setBroken((m) => new Map(m).set(p.id, { key: outboundKey(p), reason: configErrorReason(msg) }));
+}
+
+/** The server a failed start is about, unless it has to work or was already left out. */
+function culprit(msg: string, config: any, skip: ReadonlySet<string>, keep = ""): Profile | undefined {
+  const p = findProfile(offendingProfile(msg, config) ?? "");
+  return p && p.id !== keep && !skip.has(p.id) ? p : undefined;
+}
+
+/**
+ * sing-box rejects a whole config over one bad server, and subscriptions do contain bad
+ * servers. Ask it which ones it cannot load until the rest passes. `keep` must work.
+ */
+async function excludeBroken(build: (skip: ReadonlySet<string>) => any, skip: ReadonlySet<string>, keep = ""): Promise<Set<string>> {
+  const out = new Set(skip);
+  for (;;) {
+    const config = build(out);
     try {
-      coreId = await native.coreStart(JSON.stringify(config), settings.tun);
-    } catch (e: any) {
-      const msg = String(e?.message ?? e);
-      if (msg.includes("privilege-required") || msg.includes("admin-required")) {
-        setStatus("idle");
-        setTunDialog(true);
-        return;
-      }
-      throw new Error(msg);
+      await native.coreCheck(JSON.stringify(config));
+      return out;
+    } catch (e) {
+      const msg = errorText(e);
+      const p = culprit(msg, config, out, keep);
+      if (!p) throw new Error(describeConfigError(msg, config));
+      out.add(p.id);
+      markBroken(p, msg);
     }
-    api = new ClashApi({ port, secret });
-    const ok = !isTauri || (await api.waitReady(12000, () => !exited && status() === "starting"));
-    if (!ok) {
-      await native.coreStop();
-      await new Promise((r) => setTimeout(r, 150)); // let the last stderr batch land
-      const tail = logs()
-        .slice(startLogMark.seq)
-        .filter((l) => l.level === "fatal" || l.level === "error" || l.level === "panic")
-        .map((l) => l.text);
-      throw new Error(mapConfigError(tail.at(-1) ?? t("sing-box did not start in time"), config));
-    }
-    if (isTauri) {
-      await api.select("proxy", config.outbounds[0].default).catch(() => {});
-      await api.setMode(CLASH_MODE[settings.mode]).catch(() => {});
-    }
-    runningTags = new Set(config.outbounds[0].outbounds);
-    if (settings.systemProxy && isTauri) {
-      await native.sysproxySet("127.0.0.1", settings.mixedPort, settings.bypass).catch((e) => toast("warn", t("Could not set system proxy"), String(e)));
-    }
-    batch(() => {
-      setRunningVersion(version);
-      setRunningGroup(group.id);
-      setRunningTun(settings.tun);
-      setStartedAt(Date.now());
-      setStatus("running");
-    });
-    setSettings({ wasConnected: true });
-    startStreams();
-    setTimeout(refreshExitInfo, 600);
-  } catch (e: any) {
-    const msg = String(e?.message ?? e);
-    setLastError(msg);
-    setStatus("error");
-    api = null;
-    toast("error", t("Failed to connect"), msg);
   }
 }
 
-export async function disconnect(remember = true) {
-  if (status() === "idle" || status() === "stopping") return;
-  setStatus("stopping");
-  stopStreams();
-  if (settings.systemProxy && isTauri) await native.sysproxyClear().catch(() => {});
-  await native.coreStop().catch(() => {});
+function reportSkipped(before: ReadonlySet<string>, after: ReadonlySet<string>) {
+  const names = [...after].filter((id) => !before.has(id)).map((id) => findProfile(id)?.name ?? id);
+  if (names.length)
+    toast("warn", `${names.length} ${t(names.length === 1 ? "server was skipped" : "servers were skipped")}`, `${t("sing-box cannot use their settings:")} ${names.slice(0, 5).join(", ")}${names.length > 5 ? "…" : ""}`, undefined, 8000);
+}
+
+function resetRuntime() {
   api = null;
   coreId = 0;
+  runningTags = new Set();
+  exitRequest++;
   batch(() => {
-    setStatus("idle");
     setSpeed({ up: 0, down: 0 });
     setConnections([]);
     setMemory(0);
     setExitInfo(null);
+    setExitLoading(false);
     setRunningGroup("");
+    setRunningInbound(null);
+    setAutoNow("");
   });
-  if (remember) setSettings({ wasConnected: false });
+}
+
+const CANCELLED = Symbol("cancelled");
+
+export async function connect(): Promise<void> {
+  if (status() !== "idle" && status() !== "error") return;
+  const sel = resolveSelection();
+  if (!sel) {
+    toast("warn", t("Pick a server first"), t("Import a share link or subscription on the Servers page."));
+    return;
+  }
+  if (sel.id !== settings.selectedProfile) {
+    if (settings.selectedProfile) toast("info", t("The selected server no longer exists"), `${t("Using")} ${profileName(sel.id)}`);
+    setSettings({ selectedProfile: sel.id });
+  }
+
+  const mine = ++session;
+  const alive = () => mine === session;
+  const guard = () => {
+    if (!alive()) throw CANCELLED;
+  };
+  // What this core runs with. Later changes show up as "Restart to apply changes".
+  const s = { ...unwrap(settings) };
+  const version = configVersion();
+  const tun = s.tun;
+  const inbound = { port: s.mixedPort, user: s.authUser, pass: s.authPass };
+  let id = 0;
+  setStatus("starting");
+  setLastError("");
+  try {
+    if (isTauri) {
+      if (tun && !(await native.tunStatus()).granted) {
+        guard();
+        setStatus("idle");
+        setTunDialog("connect");
+        return;
+      }
+      if (!(await native.portFree(inbound.port))) {
+        guard();
+        return portInUse(inbound.port);
+      }
+    }
+    const missing = await ensureRuleSets();
+    guard();
+
+    const secret = uid(24);
+    const known = brokenIds();
+    let skip = known;
+    let config: any;
+    let mark = logMark();
+    for (;;) {
+      const port = await native.randomPort();
+      guard();
+      config = buildCurrent({ port, secret }, sel, s, skip);
+      mark = logMark();
+      id = await native.coreStart(JSON.stringify(config), tun);
+      guard();
+      const client = new ClashApi({ port, secret });
+      api = client;
+      if (!isTauri || (await client.waitReady(12000, () => alive() && !exits.has(id)))) break;
+      guard();
+      await native.coreStop(id);
+      await sleep(150); // let the last stderr batch land
+      guard();
+      const msg = lastErrorSince(mark) ?? t("sing-box did not start in time");
+      const bad = culprit(msg, config, skip, sel.id);
+      if (!bad) throw new Error(describeConfigError(msg, config));
+      markBroken(bad, msg);
+      // `check` finds the others quickly, but not everything: some only fail on start (a
+      // malformed WireGuard key), and those come back here one by one.
+      skip = await excludeBroken((without) => buildCurrent({ port, secret }, sel, s, without), new Set([...skip, bad.id]), sel.id);
+      guard();
+    }
+
+    if (isTauri) {
+      await api!.select("proxy", config.outbounds[0].default).catch(() => {});
+      await api!.setMode(CLASH_MODE[settings.mode]).catch(() => {});
+      guard();
+      setRunningInbound(inbound);
+      if (settings.systemProxy) {
+        await applySystemProxy(true).catch((e) => toast("warn", t("Could not set system proxy"), errorText(e)));
+        if (!alive()) {
+          // disconnect() may have cleared the proxy just before we set it
+          if (status() !== "starting" && status() !== "running") await applySystemProxy(false).catch(() => {});
+          throw CANCELLED;
+        }
+      }
+      if (exits.has(id)) throw new Error(lastErrorSince(mark) ?? exitText(exits.get(id)));
+    }
+    runningTags = new Set(config.outbounds[0].outbounds);
+    coreId = id;
+    batch(() => {
+      setHistory({ up: new Array(HISTORY).fill(0), down: new Array(HISTORY).fill(0) });
+      setTotals({ up: 0, down: 0 });
+      setRunningInbound(inbound);
+      setRunningVersion(version);
+      setRunningGroup(sel.group.id);
+      setRunningTun(tun);
+      setStartedAt(Date.now());
+      setStatus("running");
+    });
+    reportSkipped(known, skip);
+    startStreams();
+    setTimeout(refreshExitInfo, 600);
+    if (missing.length) void retryRuleSets(missing);
+    // picked another server while we were starting
+    if (settings.selectedProfile !== sel.id) await selectProfile(settings.selectedProfile);
+  } catch (e: any) {
+    if (id) await native.coreStop(id).catch(() => {});
+    if (e === CANCELLED || !alive()) return;
+    await releaseProxy();
+    resetRuntime();
+    const msg = t(errorText(e));
+    if (msg.includes("privilege-required") || msg.includes("admin-required")) {
+      setStatus("idle");
+      setTunDialog("connect");
+      return;
+    }
+    setLastError(msg);
+    setStatus("error");
+    toast("error", t("Failed to connect"), msg);
+  }
+}
+
+function portInUse(port: number) {
+  const msg = `${t("Port")} ${port} ${t("is already in use. Change the mixed port in Settings.")}`;
+  setLastError(msg);
+  setStatus("error");
+  toast("error", t("Failed to connect"), msg, {
+    label: t("Use another port"),
+    run: async () => {
+      setSettings({ mixedPort: await native.randomPort() }, true);
+      await connect();
+    },
+  }, 15000);
+}
+
+export async function disconnect() {
+  if (status() === "idle" || status() === "stopping") return;
+  const mine = ++session;
+  setStatus("stopping");
+  stopStreams();
+  await releaseProxy();
+  await native.coreStop().catch(() => {});
+  if (mine !== session) return;
+  resetRuntime();
+  setStatus("idle");
 }
 
 export async function restart() {
-  await disconnect(false);
+  await disconnect();
   await connect();
 }
 
 export const toggle = () => (status() === "running" || status() === "starting" ? disconnect() : connect());
 
-function onCrash(code: number | null) {
+/** The core died on its own. Come back by ourselves unless it keeps happening. */
+async function onCrash(code: number | null) {
+  const mine = ++session;
+  const now = Date.now();
+  const msg = lastErrorSince(logMark() - 30, ["fatal", "panic"]) ?? exitText(code);
+  crashes = crashes.filter((at) => now - at < 300_000);
+  const retry = crashes.length < 3;
+  crashes.push(now);
   stopStreams();
-  api = null;
-  if (settings.systemProxy && isTauri) native.sysproxyClear().catch(() => {});
-  const tail = logs()
-    .slice(-30)
-    .filter((l) => l.level === "fatal" || l.level === "error" || l.level === "panic")
-    .map((l) => l.text);
-  const msg = tail.at(-1) ?? `${t("sing-box exited with code")} ${code ?? "?"}`;
+  resetRuntime();
   setLastError(msg);
   setStatus("error");
-  toast("error", t("Core stopped unexpectedly"), msg, { label: t("Reconnect"), run: () => connect() });
+  if (retry) toast("warn", t("Core stopped unexpectedly, reconnecting…"), msg);
+  else toast("error", t("Core stopped unexpectedly"), msg, { label: t("Reconnect"), run: () => connect() }, 20000);
+  await releaseProxy();
+  if (retry) {
+    await sleep(500);
+    if (mine === session) await connect();
+  }
 }
 
 // ───────────────────────────── streams ─────────────────────────────
@@ -302,22 +494,36 @@ function startStreams() {
   stopStreams();
   if (!api) return;
   if (!isTauri) return startMockStreams();
+  const a = api;
   closers.push(
-    api.stream<{ up: number; down: number }>("/traffic", (d) => {
+    a.stream<{ up: number; down: number }>("/traffic", (d) => {
       setSpeed(d);
       pushHistory(d.up, d.down);
     }),
   );
   closers.push(
-    api.stream<ConnectionsSnapshot>("/connections?interval=1000", (d) => {
+    a.stream<ConnectionsSnapshot>("/connections?interval=1000", (d) => {
       batch(() => {
         setTotals({ up: d.uploadTotal, down: d.downloadTotal });
         setConnections(d.connections ?? []);
-        if (d.memory) setMemory(d.memory);
       });
     }),
   );
-  closers.push(api.stream<{ inuse: number }>("/memory", (d) => setMemory(d.inuse)));
+  closers.push(a.stream<{ inuse: number }>("/memory", (d) => d.inuse && setMemory(d.inuse)));
+  const auto = setInterval(refreshAuto, 4000);
+  closers.push(() => clearInterval(auto));
+  void refreshAuto();
+}
+
+/** Which server the Auto option currently goes through. */
+async function refreshAuto() {
+  const a = api;
+  if (!a || !isAuto(settings.selectedProfile)) return void setAutoNow("");
+  if (!isTauri) return; // the preview has no core to ask
+  const now = await a.now(AUTO).catch(() => "");
+  if (a !== api) return;
+  if (autoNow() && now && now !== autoNow()) setTimeout(refreshExitInfo, 400);
+  setAutoNow(now);
 }
 
 function stopStreams() {
@@ -376,17 +582,30 @@ function startMockStreams() {
 export async function selectProfile(id: string) {
   const g = groupOfProfile(id);
   if (!g) return;
+  const live = status() === "running";
+  const p = findProfile(id);
+  const reason = p && brokenReason(p);
+  if (live && reason) return void toast("error", `${t("sing-box cannot use")} “${p!.name}”`, reason);
   const sameGroup = g.id === runningGroup();
   setSettings({ selectedProfile: id, selectedGroup: g.id });
-  if (status() !== "running") return;
-  if (sameGroup && api && runningTags.has(id)) {
+  if (!live) return;
+  const tag = isAuto(id) ? AUTO : id;
+  if (sameGroup && api && runningTags.has(tag)) {
     try {
-      if (isTauri) await api.select("proxy", id);
+      if (isTauri) await api.select("proxy", tag);
+      else setAutoNow(isAuto(id) ? g.profiles[0].id : "");
+      void refreshAuto();
       setTimeout(refreshExitInfo, 400);
       return;
     } catch {}
   }
   await restart();
+}
+
+/** Select a server and make sure we are connected through it. */
+export async function useProfile(id: string) {
+  await selectProfile(id);
+  if (status() === "idle" || status() === "error") await connect();
 }
 
 export async function setMode(mode: Mode) {
@@ -398,22 +617,38 @@ export async function setMode(mode: Mode) {
   }
 }
 
+async function applySystemProxy(on: boolean) {
+  if (!isTauri) return;
+  proxyOn = on;
+  if (on) await native.sysproxySet("127.0.0.1", runningInbound()?.port ?? settings.mixedPort, unwrap(settings.bypass));
+  else await native.sysproxyClear();
+}
+
+/** Give the system proxy back. The shell keeps the old settings until this worked, and retries on exit. */
+async function releaseProxy() {
+  if (proxyOn) await applySystemProxy(false).catch((e) => toast("error", t("Could not restore the system proxy"), errorText(e), undefined, 15000));
+}
+
 export async function setSystemProxy(on: boolean) {
   setSettings({ systemProxy: on });
-  if (status() !== "running" || !isTauri) return;
+  if (status() !== "running") return;
   try {
-    if (on) await native.sysproxySet("127.0.0.1", settings.mixedPort, settings.bypass);
-    else await native.sysproxyClear();
+    await applySystemProxy(on);
   } catch (e) {
-    toast("error", t("Could not change system proxy"), String(e));
+    toast("error", t("Could not change system proxy"), errorText(e));
   }
+}
+
+export async function setBypass(list: string[]) {
+  setSettings({ bypass: list });
+  if (status() === "running" && settings.systemProxy) await applySystemProxy(true).catch(() => {});
 }
 
 export async function setTun(on: boolean) {
   if (on && isTauri) {
     const st = await native.tunStatus().catch(() => null);
     if (st && !st.granted) {
-      setTunDialog(true);
+      setTunDialog("enable");
       return;
     }
   }
@@ -422,31 +657,52 @@ export async function setTun(on: boolean) {
 }
 
 export async function grantTun(): Promise<boolean> {
+  const connectAfter = tunDialog() === "connect" || status() === "running";
+  const before = settings.tun;
   try {
+    if (platform() === "windows") {
+      // Granting replaces this process with an elevated one: leave it instructions.
+      setSettings({ tun: true, resume: connectAfter }, true);
+      await flushSaves();
+    }
     await native.tunGrant();
     setSettings({ tun: true }, true);
-    flushSaves();
     toast("success", t("TUN mode is ready"));
     if (status() === "running") await restart();
+    else if (connectAfter) await connect();
     return true;
-  } catch (e: any) {
-    toast("error", t("Could not enable TUN"), String(e?.message ?? e));
+  } catch (e) {
+    setSettings({ tun: before, resume: false }, true);
+    toast("error", t("Could not enable TUN"), errorText(e));
     return false;
   }
 }
 
+/** Send one destination somewhere specific from now on (connections page). */
+export function addQuickRule(match: string, outbound: RouteRule["outbound"]) {
+  mutateData((d) => {
+    d.routing.rules = d.routing.rules.filter((r) => !(r.match.length === 1 && r.match[0] === match));
+    d.routing.rules.unshift({ id: uid(), enabled: true, outbound, match: [match] });
+    d.routing.preset = "custom";
+  });
+  toast("success", t("Rule added"), match, status() === "running" ? { label: t("Restart to apply changes"), run: () => restart() } : undefined, 8000);
+}
+
+let exitRequest = 0;
+
 export async function refreshExitInfo() {
-  if (status() !== "running") return;
+  if (status() !== "running" || !isTauri) return;
+  const mine = ++exitRequest; // a slow answer for the previous server must not win
   setExitLoading(true);
-  const proxy = isTauri ? proxyUrl() : undefined;
+  const proxy = proxyUrl();
   const tryJson = async (url: string, map: (j: any) => any) => {
     const r = await httpFetch(url, { proxy, timeout: 7000, headers: { "User-Agent": "Mozilla/5.0" } });
     if (!r.ok) throw new Error(String(r.status));
     return map(await r.json());
   };
+  let info = null;
   try {
-    if (!isTauri) return;
-    const info = await tryJson("https://api.ip.sb/geoip", (j) => ({ ip: j.ip, cc: j.country_code, country: j.country, org: j.organization || j.isp, city: j.city }))
+    info = await tryJson("https://api.ip.sb/geoip", (j) => ({ ip: j.ip, cc: j.country_code, country: j.country, org: j.organization || j.isp, city: j.city }))
       .catch(() => tryJson("https://ipinfo.io/json", (j) => ({ ip: j.ip, cc: j.country, country: j.country, org: j.org, city: j.city })))
       .catch(async () => {
         const r = await httpFetch("https://www.cloudflare.com/cdn-cgi/trace", { proxy, timeout: 7000 });
@@ -454,27 +710,29 @@ export async function refreshExitInfo() {
         const kv = Object.fromEntries(text.split("\n").map((l) => l.split("=")));
         return { ip: kv.ip, cc: kv.loc, country: kv.loc };
       });
-    setExitInfo(info);
-  } catch {
-    setExitInfo(null);
-  } finally {
-    setExitLoading(false);
-  }
+  } catch {}
+  if (mine !== exitRequest) return;
+  setExitInfo(info);
+  setExitLoading(false);
 }
 
 // ───────────────────────────── latency ─────────────────────────────
 
-let testAbort = { cancelled: false };
+const testRuns = new Set<{ cancelled: boolean }>();
+/** Only one tester core can exist, so runs that need it wait for each other. */
+let testerQueue: Promise<unknown> = Promise.resolve();
+let testerError = "";
 
 export function cancelTests() {
-  testAbort.cancelled = true;
+  testRuns.forEach((r) => (r.cancelled = true));
+  setTesting(new Set<string>());
 }
 
 export async function testProfiles(ids: string[]) {
-  ids = ids.filter((id) => !testing().has(id));
+  ids = ids.filter((id) => !testing().has(id) && !isAuto(id));
   if (!ids.length) return;
-  testAbort = { cancelled: false };
-  const abort = testAbort;
+  const run = { cancelled: false };
+  testRuns.add(run);
   setTesting((s) => new Set([...s, ...ids]));
   const results = new Map<string, number>();
   let flushTimer: ReturnType<typeof setTimeout> | undefined;
@@ -491,69 +749,81 @@ export async function testProfiles(ids: string[]) {
     });
   };
   const record = (id: string, v: number) => {
+    if (run.cancelled) return; // an interrupted test says nothing about the server
     results.set(id, v);
     flushTimer ??= setTimeout(flush, 120);
   };
   const conc = Math.max(1, settings.testConcurrency);
   try {
-    const viaMain = status() === "running" && api ? ids.filter((id) => runningTags.has(id)) : [];
-    const others = ids.filter((id) => !viaMain.includes(id));
     if (!isTauri) {
       await pool(ids, conc, async (id) => {
-        await new Promise((r) => setTimeout(r, 150 + Math.random() * 600));
+        await sleep(150 + Math.random() * 600);
         record(id, Math.random() < 0.12 ? -1 : Math.round(40 + Math.random() * 380));
-      });
+      }, run);
       return;
     }
-    if (viaMain.length && api) {
-      const a = api;
-      await pool(viaMain, conc, async (id) => record(id, await a.delay(id, settings.testUrl, settings.testTimeout)), abort);
+    const main = status() === "running" ? api : null;
+    const viaMain = main ? ids.filter((id) => runningTags.has(id)) : [];
+    const others = ids.filter((id) => !viaMain.includes(id));
+    if (main && viaMain.length) {
+      await pool(viaMain, conc, async (id) => {
+        const v = await main.delay(id, settings.testUrl, settings.testTimeout);
+        if (main === api) record(id, v);
+      }, run);
     }
-    if (others.length) await testWithTester(others, conc, record, abort);
+    if (others.length) {
+      const turn = testerQueue.then(() => testWithTester(others, conc, record, run));
+      testerQueue = turn.catch(() => {});
+      await turn;
+    }
+  } catch (e) {
+    if (!run.cancelled) toast("error", t("Latency test failed"), errorText(e));
   } finally {
-    if (flushTimer) clearTimeout(flushTimer);
+    testRuns.delete(run);
+    clearTimeout(flushTimer);
     flush();
-    setTesting((s) => {
-      const n = new Set(s);
-      ids.forEach((id) => n.delete(id));
-      return n;
-    });
+    if (!run.cancelled)
+      setTesting((s) => {
+        const n = new Set(s);
+        ids.forEach((id) => n.delete(id));
+        return n;
+      });
   }
 }
 
-async function testWithTester(ids: string[], conc: number, record: (id: string, v: number) => void, abort: { cancelled: boolean }) {
-  let remaining = ids.map((id) => findProfile(id)).filter((p): p is Profile => !!p);
-  for (let attempt = 0; attempt < 6 && remaining.length; attempt++) {
+async function testWithTester(ids: string[], conc: number, record: (id: string, v: number) => void, run: { cancelled: boolean }) {
+  const profiles = ids.map(findProfile).filter((p): p is Profile => !!p);
+  const secret = uid(16);
+  let skip: ReadonlySet<string> = brokenIds();
+  while (!run.cancelled) {
     const port = await native.randomPort();
-    const secret = uid(16);
-    const { config, tags } = buildTestConfig(remaining, findProfile, { port, secret });
+    const build = (s: ReadonlySet<string>) => buildTestConfig(profiles.filter((p) => !s.has(p.id)), findProfile, { port, secret });
+    skip = await excludeBroken((s) => build(s).config, skip);
+    if (run.cancelled) return;
+    const { config, tags } = build(skip);
+    // Servers that cannot be loaded, and chains that cannot be built, will never work.
+    for (const p of profiles) if (!tags.includes(p.id)) record(p.id, -1);
+    if (!tags.length) return;
     const tester = new ClashApi({ port, secret });
-    let testerLog: string[] = [];
-    const off = await listen<{ kind: string; lines: string[] }>("core-log", (e) => {
-      if (e.kind === "tester") testerLog.push(...e.lines);
-    });
+    testerError = "";
+    const id = await native.testerStart(JSON.stringify(config));
     try {
-      await native.testerStart(JSON.stringify(config));
-      if (await tester.waitReady(8000, () => true)) {
-        await pool(tags, conc, async (id) => record(id, await tester.delay(id, settings.testUrl, settings.testTimeout)), abort);
+      if (await tester.waitReady(8000, () => !exits.has(id) && !run.cancelled)) {
+        await pool(tags, conc, async (tag) => {
+          const v = await tester.delay(tag, settings.testUrl, settings.testTimeout);
+          if (!exits.has(id)) record(tag, v);
+        }, run);
         return;
       }
-      // Start failed: find the broken profile, mark it, retry without it.
-      const msg = testerLog.join("\n");
-      const m = msg.match(/(outbound|endpoint)s?\[(\d+)\]/);
-      const list = m ? (m[1] === "outbound" ? config.outbounds : config.endpoints) : null;
-      const bad = m && list ? String(list[parseInt(m[2], 10)]?.tag ?? "").split("~")[0] : "";
-      if (!bad) {
-        remaining.forEach((p) => record(p.id, -1));
-        toast("error", t("Latency test failed"), msg.split("\n").slice(-2).join("\n"));
-        return;
-      }
-      record(bad, -1);
-      remaining = remaining.filter((p) => p.id !== bad);
     } finally {
-      off();
-      await native.testerStop().catch(() => {});
+      await native.testerStop(id).catch(() => {});
     }
+    if (run.cancelled) return;
+    await sleep(150); // let the last stderr batch land
+    const bad = culprit(testerError, config, skip);
+    if (!bad) throw new Error(testerError ? describeConfigError(testerError, config) : t("sing-box did not start in time"));
+    markBroken(bad, testerError);
+    skip = new Set([...skip, bad.id]);
   }
 }
 
@@ -561,24 +831,37 @@ async function testWithTester(ids: string[], conc: number, record: (id: string, 
 
 const profileKey = (p: Profile) => JSON.stringify(p.outbound);
 
+/** Keep ids (selection, chains) and latency across an update: same server first, then same name. */
 export function mergeProfiles(old: Profile[], fresh: Profile[]): Profile[] {
-  const byKey = new Map(old.map((p) => [profileKey(p), p]));
-  const byName = new Map(old.map((p) => [p.name, p]));
-  const used = new Set<string>();
-  return fresh.map((np) => {
-    const match = byKey.get(profileKey(np)) ?? byName.get(np.name);
-    if (match && !used.has(match.id)) {
-      used.add(match.id);
-      const same = profileKey(match) === profileKey(np);
-      return { ...np, id: match.id, latency: same ? match.latency : undefined, testedAt: same ? match.testedAt : undefined };
-    }
-    return np;
+  const pick = (index: Map<string, Profile[]>, key: string) => index.get(key)?.shift();
+  const index = (list: Profile[], key: (p: Profile) => string) => {
+    const m = new Map<string, Profile[]>();
+    for (const p of list) m.set(key(p), [...(m.get(key(p)) ?? []), p]);
+    return m;
+  };
+  const byKey = index(old, (p) => `${p.name}\n${profileKey(p)}`);
+  const exact = fresh.map((np) => pick(byKey, `${np.name}\n${profileKey(np)}`));
+  const used = new Set(exact.map((p) => p?.id));
+  const byOutbound = index(old.filter((p) => !used.has(p.id)), profileKey);
+  const same = fresh.map((np, i) => exact[i] ?? pick(byOutbound, profileKey(np)));
+  same.forEach((p) => used.add(p?.id));
+  const byName = index(old.filter((p) => !used.has(p.id)), (p) => p.name);
+  return fresh.map((np, i) => {
+    const match = same[i];
+    if (match) return { ...np, id: match.id, latency: match.latency, testedAt: match.testedAt };
+    const renewed = pick(byName, np.name);
+    return renewed ? { ...np, id: renewed.id } : np;
   });
 }
+
+const lastAttempt = new Map<string, number>();
+
+export const subInterval = (g: Group) => g.interval ?? g.providerInterval ?? DEFAULT_SUB_INTERVAL;
 
 export async function updateSubscription(gid: string, silent = false): Promise<boolean> {
   const g = groupById(gid);
   if (!g?.url || updatingGroups().has(gid)) return false;
+  lastAttempt.set(gid, Date.now());
   setUpdatingGroups((s) => new Set([...s, gid]));
   try {
     const proxy = settings.subUpdateViaProxy && status() === "running" ? proxyUrl() : undefined;
@@ -587,32 +870,31 @@ export async function updateSubscription(gid: string, silent = false): Promise<b
     const body = await res.text();
     const parsed = parseImport(body);
     if (!parsed.profiles.length) throw new Error(parsed.skipped.length ? `${t("No supported servers")} (${parsed.skipped.length} ${t("skipped")})` : t("No servers found"));
+    const current = groupById(gid);
+    if (!current) return false; // deleted while we were downloading
     const info = parseSubInfo(res.headers);
-    const interval = parseUpdateInterval(res.headers);
-    const affectsRunning = runningGroup() === gid;
+    const merged = mergeProfiles(unwrap(current.profiles), parsed.profiles);
+    const fingerprint = (list: Profile[]) => JSON.stringify(list.map((p) => [p.id, p.outbound]));
+    const changed = fingerprint(merged) !== fingerprint(current.profiles);
     mutateData((d) => {
-      const grp = d.groups.find((x) => x.id === gid);
-      if (!grp) return;
-      grp.profiles = mergeProfiles(grp.profiles, parsed.profiles);
+      const grp = d.groups.find((x) => x.id === gid)!;
+      grp.profiles = merged;
       grp.info = info;
       grp.updatedAt = Date.now();
       grp.error = undefined;
-      if (grp.interval === undefined && interval) grp.interval = interval;
-      if (info.title && /^(subscription|new subscription)$/i.test(grp.name)) grp.name = info.title;
-    }, affectsRunning);
-    if (!silent) toast("success", `${t("Updated")} ${g.name}`, `${parsed.profiles.length} ${t("servers")}${parsed.skipped.length ? `, ${parsed.skipped.length} ${t("skipped")}` : ""}`);
-    // keep the selection valid
-    if (settings.selectedGroup === gid && !groupById(gid)!.profiles.some((p) => p.id === settings.selectedProfile)) {
-      const first = groupById(gid)!.profiles[0];
-      if (first && status() !== "running") setSettings({ selectedProfile: first.id });
-    }
+      grp.providerInterval = parseUpdateInterval(res.headers);
+      if (info.title && (grp.autoName || allTranslations("Subscription").includes(grp.name))) grp.name = info.title;
+    }, changed && runningGroup() === gid);
+    if (!silent) toast("success", `${t("Updated")} ${groupById(gid)!.name}`, `${merged.length} ${t("servers")}${parsed.skipped.length ? `, ${parsed.skipped.length} ${t("skipped")}` : ""}`);
+    // keep the selection valid; a live connection keeps its server until the next connect
+    if (settings.selectedGroup === gid && status() !== "running" && !groupOfProfile(settings.selectedProfile)) setSettings({ selectedProfile: merged[0].id });
     return true;
-  } catch (e: any) {
-    const msg = String(e?.message ?? e);
-    mutateData((d) => {
-      const grp = d.groups.find((x) => x.id === gid);
-      if (grp) grp.error = msg;
-    }, false);
+  } catch (e) {
+    const msg = errorText(e);
+    if (groupById(gid) && groupById(gid)!.error !== msg)
+      mutateData((d) => {
+        d.groups.find((x) => x.id === gid)!.error = msg;
+      }, false);
     if (!silent) toast("error", `${t("Update failed")}: ${g.name}`, msg);
     return false;
   } finally {
@@ -624,61 +906,108 @@ export async function updateSubscription(gid: string, silent = false): Promise<b
   }
 }
 
+/** After a failure, wait before bothering the provider again. */
+const RETRY_AFTER = 15 * 60_000;
+
 async function autoUpdateSubscriptions() {
   const now = Date.now();
-  for (const g of data.groups) {
-    if (g.url && g.interval && g.interval > 0 && now - (g.updatedAt ?? 0) > g.interval * 60_000) {
+  for (const g of [...data.groups]) {
+    const interval = subInterval(g) * 60_000;
+    if (g.url && interval > 0 && now - (g.updatedAt ?? 0) > interval && now - (lastAttempt.get(g.id) ?? 0) > RETRY_AFTER) {
       await updateSubscription(g.id, true);
     }
   }
 }
 
-export async function addSubscription(url: string, name: string, ua?: string): Promise<string> {
+const hostOf = (url: string) => {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return "";
+  }
+};
+
+export async function addSubscription(url: string, opts: { name?: string; ua?: string; interval?: number } = {}): Promise<string> {
+  const existing = data.groups.find((g) => g.url === url);
+  if (existing) {
+    setSettings({ selectedGroup: existing.id });
+    await updateSubscription(existing.id);
+    return existing.id;
+  }
   const id = uid();
   mutateData((d) => {
-    d.groups.push({ id, name: name || t("Subscription"), url, ua: ua || undefined, interval: 720, profiles: [] });
+    d.groups.push({ id, name: opts.name || hostOf(url) || t("Subscription"), autoName: !opts.name || undefined, url, ua: opts.ua || undefined, interval: opts.interval, profiles: [] });
   }, false);
   setSettings({ selectedGroup: id });
   const ok = await updateSubscription(id);
-  if (ok && !settings.selectedProfile) {
+  if (ok && !groupOfProfile(settings.selectedProfile)) {
     const first = groupById(id)?.profiles[0];
     if (first) setSettings({ selectedProfile: first.id });
   }
   return id;
 }
 
-/** Import share links / configs into a group. Returns imported count. */
-export function importText(text: string, gid = settings.selectedGroup): { added: number; skipped: number } {
-  const trimmed = text.trim();
-  // a lone subscription URL
-  if (/^https?:\/\/\S+$/i.test(trimmed) && !/^https?:\/\/[^/]*@/.test(trimmed)) {
-    addSubscription(trimmed, "");
-    return { added: -1, skipped: 0 };
-  }
-  const r = parseImport(trimmed);
-  let group: Group | undefined = groupById(gid);
-  if (!group || group.url) group = data.groups.find((g) => !g.url);
-  let targetId = group?.id;
-  mutateData((d) => {
-    if (!targetId) {
-      targetId = uid();
-      d.groups.unshift({ id: targetId, name: t("My Servers"), profiles: [] });
-    }
-    d.groups.find((g) => g.id === targetId)!.profiles.push(...r.profiles);
-  }, runningGroup() === targetId);
+/** Import share links, configs and subscription URLs in any mix. */
+export function importText(text: string, gid = settings.selectedGroup): { added: number; skipped: number; subscriptions: number } {
+  const { subscriptions: subs, result: r } = parsePaste(text);
+  void (async () => {
+    for (const s of subs) await addSubscription(s.url, { name: s.name });
+  })();
+
   if (r.profiles.length) {
+    const wanted = groupById(gid);
+    let targetId = (wanted && !wanted.url ? wanted : data.groups.find((g) => !g.url))?.id;
+    mutateData((d) => {
+      if (!targetId) {
+        targetId = uid();
+        d.groups.unshift({ id: targetId, name: t("My Servers"), profiles: [] });
+      }
+      d.groups.find((g) => g.id === targetId)!.profiles.push(...r.profiles);
+    }, runningGroup() === targetId);
     setSettings({ selectedGroup: targetId! });
-    if (!settings.selectedProfile) setSettings({ selectedProfile: r.profiles[0].id });
+    if (!groupOfProfile(settings.selectedProfile)) setSettings({ selectedProfile: r.profiles[0].id });
   }
-  return { added: r.profiles.length, skipped: r.skipped.length };
+  return { added: r.profiles.length, skipped: r.skipped.length, subscriptions: subs.length };
 }
+
+/** importText plus the messages around it. Returns false when there was nothing usable. */
+export function importAndReport(text: string): boolean {
+  const r = importText(text);
+  const skipped = r.skipped ? `${r.skipped} ${t("skipped")}` : undefined;
+  if (r.added) toast("success", `${t("Imported")} ${r.added} ${r.added === 1 ? t("server") : t("servers")}`, skipped);
+  else if (r.subscriptions) toast("info", t("Adding subscription…"));
+  else toast("error", t("Nothing to import"), r.skipped ? `${r.skipped} ${t("entries were not recognized or are unsupported")}` : t("The clipboard does not contain a supported link."));
+  return r.added + r.subscriptions > 0;
+}
+
+export async function importFromClipboard() {
+  const text = await clipboardRead().catch(() => "");
+  if (!text.trim()) return void toast("warn", t("Clipboard is empty"));
+  if (importAndReport(text)) setPage("profiles");
+}
+
+const inRunningGroup = (id: string) => !!groupById(runningGroup())?.profiles.some((p) => p.id === id || p.chain?.includes(id));
 
 export function deleteProfiles(ids: string[]) {
   const set = new Set(ids);
+  const removed = data.groups.flatMap((g) => g.profiles.map((p, index) => ({ gid: g.id, index, profile: unwrap(p) })).filter((x) => set.has(x.profile.id)));
+  if (!removed.length) return;
+  const affects = ids.some(inRunningGroup);
+  const selected = settings.selectedProfile;
+  const owner = groupOfProfile(selected);
   mutateData((d) => {
-    for (const g of d.groups) g.profiles = g.profiles.filter((p) => !set.has(p.id));
-  });
-  if (set.has(settings.selectedProfile)) setSettings({ selectedProfile: activeGroup()?.profiles[0]?.id ?? "" });
+    for (const g of d.groups) if (g.profiles.some((p) => set.has(p.id))) g.profiles = g.profiles.filter((p) => !set.has(p.id));
+  }, affects);
+  if (set.has(selected)) setSettings({ selectedProfile: groupById(owner?.id ?? "")?.profiles[0]?.id ?? "" });
+  toast("success", removed.length === 1 ? `${t("Removed")} “${removed[0].profile.name}”` : `${t("Removed")} ${removed.length} ${t("servers")}`, undefined, {
+    label: t("Undo"),
+    run: () => {
+      mutateData((d) => {
+        for (const x of removed) d.groups.find((g) => g.id === x.gid)?.profiles.splice(x.index, 0, x.profile);
+      }, affects);
+      if (set.has(selected) && findProfile(selected)) setSettings({ selectedProfile: selected });
+    },
+  }, 8000);
 }
 
 export function upsertProfile(gid: string, p: Profile) {
@@ -688,16 +1017,16 @@ export function upsertProfile(gid: string, p: Profile) {
     const i = g.profiles.findIndex((x) => x.id === p.id);
     if (i >= 0) g.profiles[i] = p;
     else g.profiles.push(p);
-  }, runningGroup() === gid);
+  }, runningGroup() === gid || inRunningGroup(p.id));
 }
 
 export function deleteGroup(gid: string) {
   mutateData((d) => {
     d.groups = d.groups.filter((g) => g.id !== gid);
     if (d.groups.length === 0) d.groups.push({ id: uid(), name: t("My Servers"), profiles: [] });
-  });
+  }, runningGroup() === gid);
   if (settings.selectedGroup === gid) setSettings({ selectedGroup: data.groups[0].id });
-  if (!findProfile(settings.selectedProfile)) setSettings({ selectedProfile: "" });
+  if (!groupOfProfile(settings.selectedProfile)) setSettings({ selectedProfile: activeGroup()?.profiles[0]?.id ?? "" });
 }
 
 export function sortGroup(gid: string, by: "latency" | "name") {
@@ -709,10 +1038,14 @@ export function sortGroup(gid: string, by: "latency" | "name") {
   }, false);
 }
 
-export async function shutdown() {
-  flushSaves();
-  await native.quit();
+/** Turning Auto off while it is selected: stay on the server it was using. */
+export async function setAutoSelect(on: boolean) {
+  const id = settings.selectedProfile;
+  setSettings({ autoSelect: on }, true);
+  if (on || !isAuto(id)) return;
+  const next = findProfile(autoNow()) ?? groupOfProfile(id)?.profiles.find((p) => !brokenReason(p));
+  if (next) await selectProfile(next.id);
+  else setSettings({ selectedProfile: "" });
 }
 
-// keep imports used for tree-shaking clarity
-void bumpConfig;
+export { autoId };

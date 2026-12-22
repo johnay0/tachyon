@@ -1,20 +1,50 @@
 import { createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 import { Icon } from "../components/Icon";
-import { connections, findProfile, status } from "../lib/store";
-import { clash } from "../lib/engine";
+import { openMenu, type MenuItem } from "../components/ui";
+import { connections, findProfile, platform, status } from "../lib/store";
+import { addQuickRule, clash } from "../lib/engine";
 import { t } from "../lib/i18n";
-import { formatBytes, formatDuration } from "../lib/util";
+import { clipboardWrite } from "../lib/native";
+import { toast } from "../lib/ui";
+import { clone, formatBytes, formatDuration } from "../lib/util";
 import type { Connection } from "../lib/types";
 
 type Key = "host" | "process" | "chain" | "download" | "upload" | "time";
 
 const host = (c: Connection) => `${c.metadata.host || c.metadata.destinationIP}:${c.metadata.destinationPort}`;
-const proc = (c: Connection) => (c.metadata.processPath ?? "").split(/[\\/]/).pop() ?? "";
+/** Program name. On Linux sing-box appends the user: "/usr/bin/curl (john)". */
+const proc = (c: Connection) => {
+  const path = c.metadata.processPath ?? "";
+  return (platform() === "linux" ? path.replace(/ \([^()]*\)$/, "") : path).split(/[\\/]/).pop() ?? "";
+};
 const chainName = (c: Connection) => {
   const tag = c.chains?.[0] ?? "";
   const p = findProfile(tag.split("~")[0]);
   return p?.name ?? tag;
 };
+
+const rowMenu = (c: Connection): MenuItem[] => {
+  const target = c.metadata.host ? `suffix:${c.metadata.host}` : `ip:${c.metadata.destinationIP}`;
+  const app = proc(c);
+  return [
+    { label: t("Copy address"), icon: "copy", run: async () => (await clipboardWrite(host(c)), toast("success", t("Copied to clipboard"))) },
+    { sep: true, label: "" },
+    { label: t("Always through the proxy"), icon: "zap", run: () => addQuickRule(target, "proxy") },
+    { label: t("Always direct"), icon: "arrowRight", run: () => addQuickRule(target, "direct") },
+    { label: t("Always block"), icon: "ban", run: () => addQuickRule(target, "block") },
+    ...(app
+      ? [
+          { sep: true, label: "" },
+          { label: `${app}: ${t("through the proxy")}`, icon: "zap", run: () => addQuickRule(`process:${app}`, "proxy") },
+          { label: `${app}: ${t("direct")}`, icon: "arrowRight", run: () => addQuickRule(`process:${app}`, "direct") },
+        ]
+      : []),
+    { sep: true, label: "" },
+    { label: t("Close connection"), icon: "x", danger: true, run: () => closeOne(c.id) },
+  ];
+};
+
+const closeOne = (id: string) => void clash()?.close(id).catch(() => {});
 
 export default function Connections() {
   const [query, setQuery] = createSignal("");
@@ -69,18 +99,18 @@ export default function Connections() {
         <div class="grow">
           <h1 class="page-title">{t("Connections")}</h1>
           <div class="page-sub">
-            {src().length} {t("active")}
+            {src().length} {t("active")} · {t("right-click a row to make a rule")}
           </div>
         </div>
         <div class="search" style={{ width: "260px" }}>
           <Icon name="search" size={15} />
           <input class="input" placeholder={t("Filter by host, process, rule…")} value={query()} onInput={(e) => setQuery(e.currentTarget.value)} />
         </div>
-        <button class="btn" onClick={() => setPaused(paused() ? null : [...connections()])}>
+        <button class="btn" onClick={() => setPaused(paused() ? null : clone(connections()))}>
           <Icon name={paused() ? "play" : "pause"} size={15} />
           {paused() ? t("Resume") : t("Pause")}
         </button>
-        <button class="btn danger" disabled={status() !== "running" || !connections().length} onClick={() => clash()?.closeAll()}>
+        <button class="btn danger" disabled={status() !== "running" || !connections().length} onClick={() => void clash()?.closeAll().catch(() => {})}>
           <Icon name="x" size={15} />
           {t("Close all")}
         </button>
@@ -115,7 +145,7 @@ export default function Connections() {
             <tbody>
               <For each={rows()}>
                 {(c) => (
-                  <tr>
+                  <tr onContextMenu={(e) => openMenu(e, rowMenu(c))}>
                     <td class="selectable" title={host(c)} style={{ "font-weight": 550 }}>
                       {host(c)}
                     </td>
@@ -135,7 +165,7 @@ export default function Connections() {
                     <td class="num">{formatBytes(c.upload)}</td>
                     <td class="num faint">{formatDuration(now() - new Date(c.start).getTime())}</td>
                     <td style={{ width: "40px" }}>
-                      <button class="btn ghost icon sm" title={t("Close")} onClick={() => clash()?.close(c.id)}>
+                      <button class="btn ghost icon sm" title={t("Close")} onClick={() => closeOne(c.id)}>
                         <Icon name="x" size={14} />
                       </button>
                     </td>

@@ -4,8 +4,12 @@
 //   src-tauri/binaries/tachyon-sing-box-<triple>[.exe]   (renamed only, bytes untouched)
 //   src-tauri/resources/libcronet.{so,dll}   (NaïveProxy support, when shipped)
 //
+// The archive must match the SHA-256 pinned in core-checksums.json (the digests GitHub
+// shows on the release page). Update both that file and "singbox" in package.json to upgrade.
+//
 // usage: node scripts/fetch-core.mjs [triple]   (defaults to the host triple)
 import { execSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { createWriteStream, existsSync, mkdirSync, readFileSync, rmSync, readdirSync, copyFileSync, chmodSync, writeFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -34,6 +38,11 @@ const [platform, ext] = entry;
 const name = `sing-box-${version}-${platform}`;
 const url = `https://github.com/SagerNet/sing-box/releases/download/v${version}/${name}.${ext}`;
 const isWin = triple.includes("windows");
+const checksum = JSON.parse(readFileSync(join(root, "scripts", "core-checksums.json"), "utf8"))[`${name}.${ext}`];
+if (!checksum) {
+  console.error(`no checksum for ${name}.${ext} in scripts/core-checksums.json`);
+  process.exit(1);
+}
 
 const binDir = join(root, "src-tauri", "binaries");
 const resDir = join(root, "src-tauri", "resources");
@@ -59,6 +68,12 @@ for (let attempt = 1; ; attempt++) {
   await new Promise((r) => setTimeout(r, attempt * 2000));
 }
 await pipeline(Readable.fromWeb(res.body), createWriteStream(archive));
+const actual = createHash("sha256").update(readFileSync(archive)).digest("hex");
+if (actual !== checksum) {
+  rmSync(work, { recursive: true, force: true });
+  console.error(`checksum mismatch for ${url}\n  expected ${checksum}\n  actual   ${actual}`);
+  process.exit(1);
+}
 
 if (ext === "zip") {
   if (process.platform === "win32") {

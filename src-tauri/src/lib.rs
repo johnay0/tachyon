@@ -1,6 +1,7 @@
 mod core;
 mod privilege;
 mod proxy;
+mod store;
 #[cfg(windows)]
 mod winjob;
 
@@ -9,7 +10,7 @@ use serde::Deserialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 use tauri::image::Image;
-use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, Runtime, WindowEvent, Wry};
 
@@ -24,6 +25,9 @@ struct TrayState {
     status: MenuItem<Wry>,
     sysproxy: CheckMenuItem<Wry>,
     tun: CheckMenuItem<Wry>,
+    mode: Submenu<Wry>,
+    /// (mode id, item)
+    modes: [(&'static str, CheckMenuItem<Wry>); 3],
     quit: MenuItem<Wry>,
     connected: Option<bool>,
 }
@@ -32,6 +36,11 @@ static TRAY: LazyLock<Mutex<Option<TrayState>>> = LazyLock::new(|| Mutex::new(No
 
 const ICON_ON: &[u8] = include_bytes!("../icons/tray-on.png");
 const ICON_OFF: &[u8] = include_bytes!("../icons/tray-off.png");
+
+/// Some Linux desktops have no tray at all; hiding the window there would lose the app.
+fn has_tray() -> bool {
+    TRAY.lock().unwrap().is_some()
+}
 
 fn started_minimized() -> bool {
     std::env::args().any(|a| a == "--minimized")
@@ -60,13 +69,8 @@ async fn core_start(app: AppHandle, config: String, tun: bool) -> Result<u64, St
 }
 
 #[tauri::command]
-async fn core_stop(app: AppHandle) {
-    CORE.stop(&app, Kind::Main);
-}
-
-#[tauri::command]
-fn core_running() -> bool {
-    CORE.is_running(Kind::Main)
+async fn core_stop(app: AppHandle, id: Option<u64>) {
+    CORE.stop(&app, Kind::Main, id);
 }
 
 #[tauri::command]
@@ -76,8 +80,8 @@ async fn tester_start(app: AppHandle, config: String) -> Result<u64, String> {
 }
 
 #[tauri::command]
-async fn tester_stop(app: AppHandle) {
-    CORE.stop(&app, Kind::Tester);
+async fn tester_stop(app: AppHandle, id: Option<u64>) {
+    CORE.stop(&app, Kind::Tester, id);
 }
 
 #[tauri::command]
@@ -90,39 +94,14 @@ async fn core_check(app: AppHandle, config: String) -> Result<(), String> {
     core::check(&app, &core::bundled_core()?, &config)
 }
 
-fn valid_name(name: &str) -> bool {
-    !name.is_empty() && name.len() < 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-}
-
 #[tauri::command]
-async fn store_read(app: AppHandle, name: String) -> Result<Option<String>, String> {
-    if !valid_name(&name) {
-        return Err("invalid store name".into());
-    }
-    let path = core::data_dir(&app)?.join(format!("{name}.json"));
-    match std::fs::read_to_string(&path) {
-        Ok(s) => Ok(Some(s)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // fall back to the last good backup if the main file vanished mid-write
-            Ok(std::fs::read_to_string(path.with_extension("json.bak")).ok())
-        }
-        Err(e) => Err(e.to_string()),
-    }
+async fn store_read(app: AppHandle, name: String) -> Result<store::Loaded, String> {
+    store::read(&core::data_dir(&app)?, &name)
 }
 
 #[tauri::command]
 async fn store_write(app: AppHandle, name: String, data: String) -> Result<(), String> {
-    if !valid_name(&name) {
-        return Err("invalid store name".into());
-    }
-    let dir = core::data_dir(&app)?;
-    let path = dir.join(format!("{name}.json"));
-    let tmp = dir.join(format!("{name}.json.tmp"));
-    std::fs::write(&tmp, data.as_bytes()).map_err(|e| e.to_string())?;
-    if path.exists() {
-        let _ = std::fs::copy(&path, path.with_extension("json.bak"));
-    }
-    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    store::write(&core::data_dir(&app)?, &name, &data)
 }
 
 #[derive(serde::Serialize)]
@@ -192,11 +171,6 @@ fn rules_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
     Ok(dir)
 }
 
-#[tauri::command]
-fn rules_dir(app: AppHandle) -> Result<String, String> {
-    Ok(rules_path(&app)?.to_string_lossy().to_string())
-}
-
 #[derive(serde::Serialize)]
 struct RuleFile {
     tag: String,
@@ -232,6 +206,15 @@ fn rules_list(app: AppHandle) -> Result<Vec<RuleFile>, String> {
     Ok(out)
 }
 
+/// A captive portal or block page saved as a rule-set would stop the core from
+/// starting, so check that the file is what it claims to be.
+fn valid_rule_set(ext: &str, bytes: &[u8]) -> bool {
+    match ext {
+        "json" => serde_json::from_slice::<serde_json::Value>(bytes).is_ok_and(|v| v.get("rules").is_some()),
+        _ => bytes.starts_with(b"SRS"),
+    }
+}
+
 #[tauri::command]
 async fn rules_download(app: AppHandle, url: String, tag: String, proxy: Option<String>) -> Result<u64, String> {
     if !tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '!' || c == '@') || tag.is_empty() {
@@ -253,10 +236,10 @@ async fn rules_download(app: AppHandle, url: String, tag: String, proxy: Option<
         return Err(format!("HTTP {}", resp.status()));
     }
     let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-    if bytes.len() < 4 {
-        return Err("empty rule-set".into());
-    }
     let ext = if url.split('?').next().unwrap_or("").ends_with(".json") { "json" } else { "srs" };
+    if !valid_rule_set(ext, &bytes) {
+        return Err("the server did not return a sing-box rule-set".into());
+    }
     let dir = rules_path(&app)?;
     let tmp = dir.join(format!("{tag}.{ext}.part"));
     std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
@@ -275,7 +258,7 @@ async fn read_text_file(path: String) -> Result<String, String> {
 
 #[tauri::command]
 fn set_close_to_tray(value: bool) {
-    CLOSE_TO_TRAY.store(value, Ordering::SeqCst);
+    CLOSE_TO_TRAY.store(value && has_tray(), Ordering::SeqCst);
 }
 
 /// The UI has rendered: cancel the safety-net timer and show the window
@@ -283,20 +266,15 @@ fn set_close_to_tray(value: bool) {
 #[tauri::command]
 fn window_ready(app: AppHandle, show: bool) {
     WINDOW_SHOWN.store(true, Ordering::SeqCst);
-    if show && !started_minimized() {
+    if (show && !started_minimized()) || !has_tray() {
         show_window(&app);
     }
 }
 
+/// Bring the window up, e.g. when a tray action needs the user's attention.
 #[tauri::command]
-fn launched_minimized() -> bool {
-    started_minimized()
-}
-
-#[tauri::command]
-async fn quit_app(app: AppHandle) {
-    cleanup(&app);
-    app.exit(0);
+fn window_show(app: AppHandle) {
+    show_window(&app);
 }
 
 #[derive(Deserialize)]
@@ -306,26 +284,44 @@ struct TrayLabels {
     disconnect: String,
     sysproxy: String,
     tun: String,
+    mode: String,
+    rule: String,
+    global: String,
+    direct: String,
     quit: String,
     status: String,
 }
 
+#[derive(Deserialize)]
+struct TrayInfo {
+    connected: bool,
+    sysproxy: bool,
+    tun: bool,
+    mode: String,
+    tooltip: String,
+}
+
 #[tauri::command]
-fn tray_update(connected: bool, sysproxy: bool, tun: bool, tooltip: String, labels: TrayLabels) {
+fn tray_update(info: TrayInfo, labels: TrayLabels) {
     let mut guard = TRAY.lock().unwrap();
     let Some(t) = guard.as_mut() else { return };
     let _ = t.show.set_text(&labels.show);
-    let _ = t.toggle.set_text(if connected { &labels.disconnect } else { &labels.connect });
+    let _ = t.toggle.set_text(if info.connected { &labels.disconnect } else { &labels.connect });
     let _ = t.status.set_text(&labels.status);
     let _ = t.sysproxy.set_text(&labels.sysproxy);
-    let _ = t.sysproxy.set_checked(sysproxy);
+    let _ = t.sysproxy.set_checked(info.sysproxy);
     let _ = t.tun.set_text(&labels.tun);
-    let _ = t.tun.set_checked(tun);
+    let _ = t.tun.set_checked(info.tun);
+    let _ = t.mode.set_text(&labels.mode);
+    for ((id, item), label) in t.modes.iter().zip([&labels.rule, &labels.global, &labels.direct]) {
+        let _ = item.set_text(label);
+        let _ = item.set_checked(*id == info.mode);
+    }
     let _ = t.quit.set_text(&labels.quit);
-    let _ = t.icon.set_tooltip(Some(&tooltip));
-    if t.connected != Some(connected) {
-        t.connected = Some(connected);
-        if let Ok(img) = Image::from_bytes(if connected { ICON_ON } else { ICON_OFF }) {
+    let _ = t.icon.set_tooltip(Some(&info.tooltip));
+    if t.connected != Some(info.connected) {
+        t.connected = Some(info.connected);
+        if let Ok(img) = Image::from_bytes(if info.connected { ICON_ON } else { ICON_OFF }) {
             let _ = t.icon.set_icon(Some(img));
         }
     }
@@ -339,11 +335,18 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let toggle = MenuItem::with_id(app, "toggle", "Connect", true, None::<&str>)?;
     let sysproxy = CheckMenuItem::with_id(app, "sysproxy", "System Proxy", true, false, None::<&str>)?;
     let tun = CheckMenuItem::with_id(app, "tun", "TUN Mode", true, false, None::<&str>)?;
+    let mode_item = |id: &str, label: &str| CheckMenuItem::with_id(app, id, label, true, false, None::<&str>);
+    let modes = [
+        ("rule", mode_item("mode:rule", "Rule")?),
+        ("global", mode_item("mode:global", "Global")?),
+        ("direct", mode_item("mode:direct", "Direct")?),
+    ];
+    let mode = Submenu::with_items(app, "Mode", true, &[&modes[0].1, &modes[1].1, &modes[2].1])?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
     let sep3 = PredefinedMenuItem::separator(app)?;
-    let menu = Menu::with_items(app, &[&status, &sep1, &toggle, &sysproxy, &tun, &sep2, &show, &sep3, &quit])?;
+    let menu = Menu::with_items(app, &[&status, &sep1, &toggle, &sysproxy, &tun, &mode, &sep2, &show, &sep3, &quit])?;
 
     let icon = TrayIconBuilder::with_id("main")
         .icon(Image::from_bytes(ICON_OFF)?)
@@ -367,11 +370,32 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         })
         .build(app)?;
 
-    *TRAY.lock().unwrap() = Some(TrayState { icon, show, toggle, status, sysproxy, tun, quit, connected: None });
+    *TRAY.lock().unwrap() = Some(TrayState { icon, show, toggle, status, sysproxy, tun, mode, modes, quit, connected: None });
     Ok(())
 }
 
 // ───────────────────────────── entry ─────────────────────────────
+
+/// Logging out or shutting down ends us with a signal, not a window event. Without
+/// this the system proxy would still point at a dead port after the next boot.
+#[cfg(unix)]
+fn exit_on_signals(app: AppHandle) {
+    use tokio::signal::unix::{signal, SignalKind};
+    tauri::async_runtime::spawn(async move {
+        let (Ok(mut term), Ok(mut int), Ok(mut hup)) =
+            (signal(SignalKind::terminate()), signal(SignalKind::interrupt()), signal(SignalKind::hangup()))
+        else {
+            return;
+        };
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+            _ = hup.recv() => {}
+        }
+        cleanup(&app);
+        app.exit(0);
+    });
+}
 
 pub fn run() {
     #[cfg(windows)]
@@ -394,7 +418,6 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             core_start,
             core_stop,
-            core_running,
             tester_start,
             tester_stop,
             core_version,
@@ -410,19 +433,23 @@ pub fn run() {
             tun_status,
             tun_grant,
             set_close_to_tray,
-            rules_dir,
             rules_list,
             rules_download,
             read_text_file,
             window_ready,
-            launched_minimized,
-            quit_app,
+            window_show,
             tray_update,
         ])
         .setup(|app| {
             let handle = app.handle().clone();
+            core::lock_down_data_dir(&handle);
             core::sweep_stale(&handle);
-            build_tray(&handle)?;
+            if let Err(e) = build_tray(&handle) {
+                eprintln!("no tray icon: {e}");
+                CLOSE_TO_TRAY.store(false, Ordering::SeqCst);
+            }
+            #[cfg(unix)]
+            exit_on_signals(handle.clone());
             // Safety net: if the UI never reports ready, show the window anyway.
             if !started_minimized() {
                 let h = handle.clone();
@@ -452,4 +479,18 @@ pub fn run() {
         RunEvent::Reopen { .. } => show_window(app),
         _ => {}
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_rule_set;
+
+    #[test]
+    fn only_accepts_real_rule_sets() {
+        assert!(valid_rule_set("srs", b"SRS\x03rest"));
+        assert!(!valid_rule_set("srs", b"<!doctype html><title>Blocked</title>"));
+        assert!(!valid_rule_set("srs", b""));
+        assert!(valid_rule_set("json", br#"{"version":3,"rules":[]}"#));
+        assert!(!valid_rule_set("json", b"[]"));
+    }
 }

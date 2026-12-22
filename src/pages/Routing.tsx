@@ -2,13 +2,13 @@ import { createMemo, createResource, createSignal, For, Show } from "solid-js";
 import { Icon } from "../components/Icon";
 import { Modal, Seg, Setting, Switch } from "../components/ui";
 import { data, mutateData, setRouting, status } from "../lib/store";
-import { DIRECT_DNS_PRESETS, MATCHERS, PRESETS, presetRules, REMOTE_DNS_PRESETS } from "../lib/presets";
+import { DEFAULT_ROUTING, DIRECT_DNS_PRESETS, MATCHERS, PRESETS, presetRules, REMOTE_DNS_PRESETS } from "../lib/presets";
 import { refreshRuleFiles, updateAllRuleSets } from "../lib/engine";
-import { requiredRuleSets } from "../lib/config";
-import { t } from "../lib/i18n";
+import { isDnsAddress, parseMatcher, requiredRuleSets } from "../lib/config";
+import { ago, t } from "../lib/i18n";
 import type { RouteRule, RoutingPreset } from "../lib/types";
 import { confirmDialog, toast } from "../lib/ui";
-import { formatAgo, formatBytes, uid } from "../lib/util";
+import { formatBytes, uid } from "../lib/util";
 
 const OUT_BADGE: Record<RouteRule["outbound"], string> = { proxy: "accent", direct: "ok", block: "err" };
 
@@ -22,10 +22,8 @@ function RuleEditor(props: { rule?: RouteRule; onClose: () => void }) {
       .map((l) => l.trim())
       .filter(Boolean);
     if (!match.length) return toast("warn", t("Add at least one matcher"));
-    const bad = match.filter(
-      (m) => m.includes(":") && !MATCHERS.some((x) => m.toLowerCase().startsWith(x.prefix + ":")) && !/^https?:/.test(m) && !/^(full|regexp|cidr):/.test(m),
-    );
-    if (bad.length) return toast("warn", t("Unknown matcher type"), bad.slice(0, 3).join("\n"));
+    const bad = match.filter((m) => parseMatcher(m)?.kind === "unknown");
+    if (bad.length) return toast("warn", t("This matcher is not valid"), bad.slice(0, 3).join("\n"));
     mutateData((d) => {
       const rule: RouteRule = { id: props.rule?.id ?? uid(), enabled: props.rule?.enabled ?? true, name: name().trim() || undefined, outbound: out(), match };
       const i = d.routing.rules.findIndex((r) => r.id === rule.id);
@@ -39,6 +37,7 @@ function RuleEditor(props: { rule?: RouteRule; onClose: () => void }) {
     <Modal
       title={props.rule ? t("Edit rule") : t("New rule")}
       onClose={props.onClose}
+      onSubmit={save}
       footer={
         <>
           <button class="btn" onClick={props.onClose}>
@@ -51,7 +50,7 @@ function RuleEditor(props: { rule?: RouteRule; onClose: () => void }) {
         </>
       }
     >
-      <div class="grid2">
+      <div class="grid2" style={{ "grid-template-columns": "minmax(0, 1fr) auto" }}>
         <div class="field">
           <label>{t("Name")}</label>
           <input class="input" value={name()} placeholder={t("e.g. Streaming")} onInput={(e) => setName(e.currentTarget.value)} />
@@ -79,6 +78,7 @@ function RuleEditor(props: { rule?: RouteRule; onClose: () => void }) {
           onInput={(e) => setText(e.currentTarget.value)}
           placeholder={"suffix:netflix.com\ngeosite:openai\nip:1.1.1.0/24\nprocess:Telegram"}
         />
+        <span class="hint">{t("network: and protocol: narrow the other lines instead, e.g. geosite:youtube + network:udp.")}</span>
       </div>
       <div class="grid2" style={{ gap: "4px 14px" }}>
         <For each={MATCHERS}>
@@ -104,7 +104,7 @@ export default function Routing() {
   const r = () => data.routing;
   const needed = createMemo(() => requiredRuleSets(r()));
   const [files, { refetch }] = createResource(
-    () => needed().length,
+    () => needed().map((n) => n.tag).join() || "none",
     () => refreshRuleFiles(),
   );
 
@@ -127,9 +127,22 @@ export default function Routing() {
       d.routing.rules = presetRules(id);
       d.routing.bypassLan = id !== "global";
       d.routing.final = "proxy";
-      if (info.directDns && (d.routing.dns.direct === "local" || DIRECT_DNS_PRESETS.includes(d.routing.dns.direct))) d.routing.dns.direct = info.directDns;
+      // follow the preset unless the user picked a server of their own
+      const dns = d.routing.dns;
+      if (dns.direct === DEFAULT_ROUTING.dns.direct || PRESETS.some((p) => p.directDns === dns.direct)) dns.direct = info.directDns ?? DEFAULT_ROUTING.dns.direct;
     });
     toast("success", `${t("Routing")}: ${t(info.title)}`);
+  };
+
+  const setDns = (key: "remote" | "direct", el: HTMLInputElement) => {
+    const value = el.value.trim() || DEFAULT_ROUTING.dns[key];
+    if (!isDnsAddress(value)) {
+      toast("warn", t("This DNS address is not valid"), value);
+      el.value = r().dns[key];
+      return;
+    }
+    el.value = value;
+    if (value !== r().dns[key]) setRouting({ dns: { ...r().dns, [key]: value } });
   };
 
   const move = (i: number, dir: -1 | 1) =>
@@ -222,17 +235,18 @@ export default function Routing() {
                       </div>
                     </div>
                     <div class="rule-actions">
-                      <button class="btn ghost icon sm" disabled={i() === 0} onClick={() => move(i(), -1)}>
+                      <button class="btn ghost icon sm" disabled={i() === 0} title={t("Move up")} onClick={() => move(i(), -1)}>
                         <Icon name="chevronUp" size={15} />
                       </button>
-                      <button class="btn ghost icon sm" disabled={i() === r().rules.length - 1} onClick={() => move(i(), 1)}>
+                      <button class="btn ghost icon sm" disabled={i() === r().rules.length - 1} title={t("Move down")} onClick={() => move(i(), 1)}>
                         <Icon name="chevronDown" size={15} />
                       </button>
-                      <button class="btn ghost icon sm" onClick={() => setEditing({ rule })}>
+                      <button class="btn ghost icon sm" title={t("Edit")} onClick={() => setEditing({ rule })}>
                         <Icon name="edit" size={14} />
                       </button>
                       <button
                         class="btn ghost icon sm danger"
+                        title={t("Delete")}
                         onClick={() => mutateData((d) => ((d.routing.rules = d.routing.rules.filter((x) => x.id !== rule.id)), (d.routing.preset = "custom")))}
                       >
                         <Icon name="trash" size={14} />
@@ -315,7 +329,7 @@ export default function Routing() {
                       <span class={`dot ${fileFor(ref.tag) ? "on" : ""}`} style={{ width: "6px", height: "6px", "box-shadow": "none" }} />
                       <span class="mono grow ellipsis">{ref.tag}</span>
                       <span class="faint">
-                        {fileFor(ref.tag) ? `${formatBytes(fileFor(ref.tag)!.size)} · ${formatAgo(fileFor(ref.tag)!.modified)}` : t("not downloaded")}
+                        {fileFor(ref.tag) ? `${formatBytes(fileFor(ref.tag)!.size)} · ${ago(fileFor(ref.tag)!.modified)}` : t("not downloaded")}
                       </span>
                     </div>
                   )}
@@ -337,7 +351,7 @@ export default function Routing() {
                   class="input mono"
                   list="dns-remote"
                   value={r().dns.remote}
-                  onChange={(e) => setRouting({ dns: { ...r().dns, remote: e.currentTarget.value.trim() } })}
+                  onChange={(e) => setDns("remote", e.currentTarget)}
                 />
                 <datalist id="dns-remote">
                   <For each={REMOTE_DNS_PRESETS}>{(d) => <option value={d} />}</For>
@@ -349,7 +363,7 @@ export default function Routing() {
                   class="input mono"
                   list="dns-direct"
                   value={r().dns.direct}
-                  onChange={(e) => setRouting({ dns: { ...r().dns, direct: e.currentTarget.value.trim() } })}
+                  onChange={(e) => setDns("direct", e.currentTarget)}
                 />
                 <datalist id="dns-direct">
                   <For each={DIRECT_DNS_PRESETS}>{(d) => <option value={d} />}</For>

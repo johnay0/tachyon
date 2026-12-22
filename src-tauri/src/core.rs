@@ -83,16 +83,16 @@ impl Core {
         }
     }
 
-    pub fn is_running(&self, kind: Kind) -> bool {
-        let mut slot = self.slot(kind).lock().unwrap();
-        match slot.as_mut() {
-            Some(p) => matches!(p.child.try_wait(), Ok(None)),
-            None => false,
-        }
-    }
-
-    pub fn stop(&self, app: &AppHandle<impl Runtime>, kind: Kind) {
-        let proc = self.slot(kind).lock().unwrap().take();
+    /// Stop the process in this slot. With an `id`, only if it is still that run, so a
+    /// cancelled start cannot take down the one that replaced it.
+    pub fn stop(&self, app: &AppHandle<impl Runtime>, kind: Kind, id: Option<u64>) {
+        let proc = {
+            let mut slot = self.slot(kind).lock().unwrap();
+            if id.is_some() && slot.as_ref().map(|p| p.id) != id {
+                return;
+            }
+            slot.take()
+        };
         if let Some(mut p) = proc {
             terminate(&mut p.child);
         }
@@ -102,8 +102,8 @@ impl Core {
     }
 
     pub fn stop_all(&self, app: &AppHandle<impl Runtime>) {
-        self.stop(app, Kind::Tester);
-        self.stop(app, Kind::Main);
+        self.stop(app, Kind::Tester, None);
+        self.stop(app, Kind::Main, None);
     }
 
     pub fn start<R: Runtime>(
@@ -113,7 +113,7 @@ impl Core {
         config: &str,
         binary: PathBuf,
     ) -> Result<u64, String> {
-        self.stop(app, kind);
+        self.stop(app, kind, None);
         let dir = work_dir(app, kind)?;
         let config_path = dir.join("config.json");
         fs::write(&config_path, config).map_err(|e| format!("write config: {e}"))?;
@@ -137,17 +137,23 @@ impl Core {
 
         let id = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
         let _ = fs::write(dir.join("core.pid"), child.id().to_string());
+        let (out, err) = (child.stdout.take(), child.stderr.take());
 
-        if let Some(out) = child.stdout.take() {
+        // Register the process before reading its output: a core that dies at once
+        // must already be in its slot, or the exit would look like a deliberate stop.
+        let replaced = self.slot(kind).lock().unwrap().replace(Proc { child, id });
+        if let Some(mut old) = replaced {
+            terminate(&mut old.child); // lost a race with a parallel start
+        }
+
+        if let Some(out) = out {
             let app = app.clone();
             thread::spawn(move || pump(app, kind, id, out, None));
         }
-        if let Some(err) = child.stderr.take() {
+        if let Some(err) = err {
             let app = app.clone();
             thread::spawn(move || pump(app, kind, id, err, Some(self)));
         }
-
-        *self.slot(kind).lock().unwrap() = Some(Proc { child, id });
         Ok(id)
     }
 
@@ -290,6 +296,18 @@ pub fn data_dir<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// The data folder holds server credentials and the privileged core copy: keep
+/// other local users out of it.
+pub fn lock_down_data_dir<R: Runtime>(app: &AppHandle<R>) {
+    #[cfg(unix)]
+    if let Ok(dir) = data_dir(app) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    let _ = app; // %APPDATA% is private to the user already
+}
+
 pub fn work_dir<R: Runtime>(app: &AppHandle<R>, kind: Kind) -> Result<PathBuf, String> {
     let dir = data_dir(app)?.join(kind.dir());
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -346,7 +364,8 @@ pub fn version(binary: &Path) -> Result<String, String> {
 
 pub fn check<R: Runtime>(app: &AppHandle<R>, binary: &Path, config: &str) -> Result<(), String> {
     let dir = work_dir(app, Kind::Tester)?;
-    let path = dir.join("check.json");
+    static SEQ: AtomicU64 = AtomicU64::new(0); // checks may overlap
+    let path = dir.join(format!("check-{}.json", SEQ.fetch_add(1, Ordering::Relaxed)));
     fs::write(&path, config).map_err(|e| e.to_string())?;
     let mut cmd = Command::new(binary);
     cmd.arg("check").arg("-c").arg(&path).arg("-D").arg(&dir).arg("--disable-color").stdin(Stdio::null());
@@ -380,6 +399,11 @@ pub fn sweep_stale<R: Runtime>(app: &AppHandle<R>) {
         if is_sing_box(pid) {
             unsafe {
                 libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            }
+            // Give it a moment to release its port before we connect again.
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            while Instant::now() < deadline && is_sing_box(pid) {
+                thread::sleep(Duration::from_millis(25));
             }
         }
         #[cfg(windows)]

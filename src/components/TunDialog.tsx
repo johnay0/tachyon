@@ -2,8 +2,8 @@ import { createSignal, Show } from "solid-js";
 import { Modal } from "./ui";
 import { Icon } from "./Icon";
 import { tunDialog, setTunDialog } from "../lib/ui";
-import { grantTun } from "../lib/engine";
-import { platform } from "../lib/store";
+import { connect, grantTun } from "../lib/engine";
+import { platform, setSettings } from "../lib/store";
 import { t } from "../lib/i18n";
 
 export function TunDialog() {
@@ -18,14 +18,20 @@ export function TunDialog() {
     setBusy(true);
     const ok = await grantTun();
     setBusy(false);
-    if (ok) setTunDialog(false);
+    if (ok) setTunDialog("");
+  };
+  const close = () => setTunDialog("");
+  const withoutTun = () => {
+    close();
+    setSettings({ tun: false }, true);
+    connect();
   };
   return (
     <Show when={tunDialog()}>
       <Modal
         title={t("Enable TUN mode")}
         size="narrow"
-        onClose={() => setTunDialog(false)}
+        onClose={close}
         icon={
           <div class="flag" style={{ background: "var(--accent-soft)", color: "var(--accent)" }}>
             <Icon name="shield" size={18} />
@@ -33,9 +39,11 @@ export function TunDialog() {
         }
         footer={
           <>
-            <button class="btn" onClick={() => setTunDialog(false)}>
-              {t("Not now")}
-            </button>
+            <Show when={tunDialog() === "connect"} fallback={<button class="btn" onClick={close}>{t("Not now")}</button>}>
+              <button class="btn" onClick={withoutTun} disabled={busy()}>
+                {t("Connect without TUN")}
+              </button>
+            </Show>
             <button class="btn primary" onClick={go} disabled={busy()}>
               <Show when={busy()} fallback={<Icon name="key" size={15} />}>
                 <Icon name="refresh" size={15} class="spin" />

@@ -29,8 +29,11 @@ export interface Group {
   /** Subscription URL; empty for local groups. */
   url?: string;
   ua?: string;
-  /** Auto update interval in minutes; 0 = off. */
+  /** Auto update interval in minutes; 0 = off; undefined = whatever the provider asks for. */
   interval?: number;
+  providerInterval?: number;
+  /** The name was not chosen by the user, so the provider's title may replace it. */
+  autoName?: boolean;
   updatedAt?: number;
   info?: SubInfo;
   error?: string;
@@ -83,7 +86,8 @@ export interface Settings {
   autoConnect: boolean;
   startMinimized: boolean;
   closeToTray: boolean;
-  wasConnected: boolean;
+  /** One-shot: connect again after a restart we triggered (update, elevation). */
+  resume: boolean;
   // inbound
   mixedPort: number;
   allowLan: boolean;

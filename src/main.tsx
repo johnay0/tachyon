@@ -5,6 +5,7 @@ import App from "./App";
 import { init } from "./lib/engine";
 import { native, isTauri } from "./lib/native";
 import { settings } from "./lib/store";
+import { startUpdateChecks } from "./lib/updater";
 
 // Read the persisted theme synchronously-ish before first paint to avoid a flash.
 try {
@@ -16,8 +17,6 @@ init()
   .catch((e) => console.error("init failed", e))
   .finally(() => {
     render(() => <App />, document.getElementById("root")!);
-    try {
-      localStorage.setItem("tachyon:theme", document.documentElement.dataset.theme ?? "dark");
-    } catch {}
     if (isTauri) requestAnimationFrame(() => native.windowReady(!settings.startMinimized));
+    startUpdateChecks();
   });

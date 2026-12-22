@@ -1,8 +1,9 @@
 import type { RouteRule, Routing, RoutingPreset, Settings } from "./types";
 import { uid } from "./util";
+import { singbox, version } from "../../package.json";
 
-export const SINGBOX_VERSION = "1.14.9";
-export const APP_VERSION = "1.0.0";
+export const SINGBOX_VERSION = singbox;
+export const APP_VERSION = version;
 
 export const DEFAULT_SETTINGS: Settings = {
   lang: "en",
@@ -16,7 +17,7 @@ export const DEFAULT_SETTINGS: Settings = {
   autoConnect: false,
   startMinimized: false,
   closeToTray: true,
-  wasConnected: false,
+  resume: false,
   mixedPort: 2080,
   allowLan: false,
   authUser: "",
@@ -36,6 +37,9 @@ export const DEFAULT_SETTINGS: Settings = {
   closeOnSwitch: true,
   autoSelect: true,
 };
+
+/** Update interval for subscriptions that do not ask for a specific one (minutes). */
+export const DEFAULT_SUB_INTERVAL = 720;
 
 export const UA_PRESETS = [`Tachyon/${APP_VERSION}`, `sing-box ${SINGBOX_VERSION}`, "v2rayN/7.0", "clash-verge/v2.0", "ClashMeta"];
 
@@ -167,6 +171,14 @@ export function ruleSetFor(matcher: string, mirror: Routing["mirror"]): RuleSetR
     return { tag: `rs-${base}-${hashTag(val)}`, kind: "mixed", url: val };
   }
   return null;
+}
+
+/** The same rule-set on every mirror, preferred one first; custom URLs have only one source. */
+export function ruleSetUrls(ref: RuleSetRef, mirror: Routing["mirror"]): string[] {
+  const m = ref.tag.match(/^(geosite|geoip)-/);
+  if (!m || ref.kind === "mixed") return [ref.url];
+  const order = [mirror, ...(Object.keys(MIRRORS) as Routing["mirror"][]).filter((k) => k !== mirror)];
+  return order.map((k) => MIRRORS[k](`sing-${m[1]}`, `${ref.tag}.srs`));
 }
 
 export const ADS_RULESET = "geosite:category-ads-all";

@@ -1035,6 +1035,7 @@ button {
   letter-spacing: -0.2px;
 }
 .status-small {
+  padding-inline: 18px;
   color: var(--text-3);
   font-variant-numeric: tabular-nums;
   margin-top: 2px;
@@ -1328,6 +1329,14 @@ button {
   width: 3px;
   border-radius: 0 3px 3px 0;
   background: linear-gradient(var(--accent), var(--accent-2));
+}
+.auto-row {
+  position: relative;
+  flex: none;
+  margin-bottom: 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--panel);
 }
 .radio {
   width: 16px;
@@ -1701,6 +1710,11 @@ button {
   font-weight: 600;
   font-size: 12px;
   animation: fadeUp 0.25s both;
+}
+.pill-btn.accent {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
 }
 .pill-btn:hover {
   filter: brightness(1.15);

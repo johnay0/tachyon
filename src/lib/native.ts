@@ -2,6 +2,7 @@
 // preview / screenshots) a small in-memory mock stands in for the shell.
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen as tauriListen, type UnlistenFn } from "@tauri-apps/api/event";
+import { SINGBOX_VERSION } from "./presets";
 
 export const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
@@ -18,12 +19,24 @@ export interface TunStatus {
   elevated: boolean;
 }
 
+export interface TrayInfo {
+  connected: boolean;
+  sysproxy: boolean;
+  tun: boolean;
+  mode: string;
+  tooltip: string;
+}
+
 export interface TrayLabels {
   show: string;
   connect: string;
   disconnect: string;
   sysproxy: string;
   tun: string;
+  mode: string;
+  rule: string;
+  global: string;
+  direct: string;
   quit: string;
   status: string;
 }
@@ -35,14 +48,14 @@ const mockEmit = (event: string, payload: any) => mockListeners.get(event)?.forE
 async function mock(cmd: string, args: any): Promise<any> {
   switch (cmd) {
     case "store_read":
-      return localStorage.getItem(`tachyon:${args.name}`);
+      return { data: localStorage.getItem(`tachyon:${args.name}`), recovered: false };
     case "store_write":
       localStorage.setItem(`tachyon:${args.name}`, args.data);
       return;
     case "app_paths":
       return { data: "~/.local/share/tachyon", core: "sing-box", os: navigator.platform.toLowerCase().includes("mac") ? "macos" : "linux", arch: "x86_64" };
     case "core_version":
-      return "1.14.9";
+      return SINGBOX_VERSION;
     case "random_port":
       return 9090;
     case "port_free":
@@ -58,8 +71,6 @@ async function mock(cmd: string, args: any): Promise<any> {
       return { enabled: false, host: "", port: 0 };
     case "rules_list":
       return [];
-    case "launched_minimized":
-      return false;
     default:
       return null;
   }
@@ -79,13 +90,13 @@ export async function listen<T>(event: string, handler: Handler<T>): Promise<Unl
 
 export const native = {
   coreStart: (config: string, tun: boolean) => invoke<number>("core_start", { config, tun }),
-  coreStop: () => invoke<void>("core_stop"),
-  coreRunning: () => invoke<boolean>("core_running"),
+  /** Stops the given run only; without an id, whatever is running. */
+  coreStop: (id?: number) => invoke<void>("core_stop", { id: id ?? null }),
   testerStart: (config: string) => invoke<number>("tester_start", { config }),
-  testerStop: () => invoke<void>("tester_stop"),
+  testerStop: (id?: number) => invoke<void>("tester_stop", { id: id ?? null }),
   coreVersion: () => invoke<string>("core_version"),
   coreCheck: (config: string) => invoke<void>("core_check", { config }),
-  storeRead: (name: string) => invoke<string | null>("store_read", { name }),
+  storeRead: (name: string) => invoke<{ data: string | null; recovered: boolean } | null>("store_read", { name }),
   storeWrite: (name: string, data: string) => invoke<void>("store_write", { name, data }),
   paths: () => invoke<Paths>("app_paths"),
   portFree: (port: number) => invoke<boolean>("port_free", { port }),
@@ -97,13 +108,10 @@ export const native = {
   tunGrant: () => invoke<void>("tun_grant"),
   setCloseToTray: (value: boolean) => invoke<void>("set_close_to_tray", { value }),
   windowReady: (show: boolean) => invoke<void>("window_ready", { show }),
-  launchedMinimized: () => invoke<boolean>("launched_minimized"),
-  quit: () => invoke<void>("quit_app"),
-  trayUpdate: (connected: boolean, sysproxy: boolean, tun: boolean, tooltip: string, labels: TrayLabels) =>
-    invoke<void>("tray_update", { connected, sysproxy, tun, tooltip, labels }),
+  windowShow: () => invoke<void>("window_show"),
+  trayUpdate: (info: TrayInfo, labels: TrayLabels) => invoke<void>("tray_update", { info, labels }),
   rulesDownload: (url: string, tag: string, proxy: string | null) => invoke<number>("rules_download", { url, tag, proxy }),
   rulesList: () => invoke<{ tag: string; size: number; modified: number; path: string }[]>("rules_list"),
-  rulesDir: () => invoke<string>("rules_dir"),
   readTextFile: (path: string) => invoke<string>("read_text_file", { path }),
 };
 

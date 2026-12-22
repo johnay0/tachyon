@@ -3,14 +3,14 @@ import { Icon } from "../components/Icon";
 import { Latency, openMenu, VirtualList, type MenuItem } from "../components/ui";
 import { ProfileEditor } from "../components/ProfileEditor";
 import { GroupDialog, ImportDialog, ShareDialog } from "../components/Dialogs";
-import { activeGroup, data, mutateData, runningGroup, setSettings, settings, status, testing, updatingGroups } from "../lib/store";
-import { cancelTests, connect, deleteGroup, deleteProfiles, importText, selectProfile, sortGroup, testProfiles, updateSubscription } from "../lib/engine";
-import { t } from "../lib/i18n";
+import { activeGroup, autoAvailable, autoId, autoNow, brokenReason, data, findProfile, mutateData, runningGroup, setSettings, settings, status, testing, updatingGroups } from "../lib/store";
+import { cancelTests, deleteGroup, deleteProfiles, importFromClipboard, selectProfile, sortGroup, testProfiles, updateSubscription, useProfile } from "../lib/engine";
+import { ago, t } from "../lib/i18n";
 import { describe, PROTOCOL_LABEL, toLink } from "../lib/links";
-import { clipboardRead, clipboardWrite } from "../lib/native";
+import { clipboardWrite, openUrl } from "../lib/native";
 import type { Group, Profile } from "../lib/types";
 import { confirmDialog, toast } from "../lib/ui";
-import { clone, formatAgo, formatBytes, uid } from "../lib/util";
+import { clone, formatBytes, uid } from "../lib/util";
 
 const PROTO_COLORS: Record<string, string> = {
   vless: "#8b7bff",
@@ -34,7 +34,7 @@ function protoStyle(type: string) {
 
 export function address(p: Profile): string {
   const o = p.outbound;
-  if (o.type === "chain") return `${(p.chain ?? []).length} hops`;
+  if (o.type === "chain") return (p.chain ?? []).map((id) => findProfile(id)?.name ?? "?").join(" → ");
   const host = o.server ?? o.peers?.[0]?.address ?? "";
   const port = o.server_ports?.length ? o.server_ports.join(",") : (o.server_port ?? o.peers?.[0]?.port ?? "");
   return `${host.includes(":") ? `[${host}]` : host}:${port}`;
@@ -57,21 +57,13 @@ export default function Profiles() {
     return g.profiles.filter((p) => p.name.toLowerCase().includes(q) || address(p).toLowerCase().includes(q) || p.outbound.type.includes(q));
   });
   const selectedIndex = createMemo(() => list().findIndex((p) => p.id === settings.selectedProfile));
+  const auto = () => autoId(group()?.id ?? "");
   const anyTesting = () => testing().size > 0;
 
-  const pasteImport = async () => {
-    const text = await clipboardRead().catch(() => "");
-    if (!text.trim()) return toast("warn", t("Clipboard is empty"));
-    const r = importText(text);
-    if (r.added === -1) return toast("info", t("Adding subscription…"));
-    if (r.added === 0) return toast("error", t("Nothing to import"), t("The clipboard does not contain a supported link."));
-    toast("success", `${t("Imported")} ${r.added} ${t("servers")}`, r.skipped ? `${r.skipped} ${t("skipped")}` : undefined);
-  };
-
-  const rowMenu = (e: MouseEvent, p: Profile): MenuItem[] => {
+  const rowMenu = (p: Profile): MenuItem[] => {
     const link = toLink(p);
     return [
-      { label: t("Use this server"), icon: "zap", run: () => use(p) },
+      { label: t("Use this server"), icon: "zap", run: () => useProfile(p.id) },
       { label: t("Test latency"), icon: "activity", run: () => testProfiles([p.id]) },
       { sep: true, label: "" },
       { label: t("Edit"), icon: "edit", run: () => setEditing({ profile: p }) },
@@ -85,17 +77,11 @@ export default function Profiles() {
             const g = d.groups.find((x) => x.id === group()!.id)!;
             const i = g.profiles.findIndex((x) => x.id === p.id);
             g.profiles.splice(i + 1, 0, { ...clone(p), id: uid(), name: `${p.name} (copy)`, latency: undefined });
-          }),
+          }, runningGroup() === group()!.id),
       },
       { sep: true, label: "" },
       { label: t("Delete"), icon: "trash", danger: true, run: () => deleteProfiles([p.id]) },
     ];
-    void e;
-  };
-
-  const use = async (p: Profile) => {
-    await selectProfile(p.id);
-    if (status() === "idle" || status() === "error") connect();
   };
 
   const groupMenu = (): MenuItem[] => {
@@ -114,7 +100,6 @@ export default function Profiles() {
           const dead = g.profiles.filter((p) => p.latency === -1).map((p) => p.id);
           if (!dead.length) return toast("info", t("No timed-out servers"));
           deleteProfiles(dead);
-          toast("success", `${t("Removed")} ${dead.length}`);
         },
       },
       {
@@ -130,7 +115,6 @@ export default function Profiles() {
           });
           if (!dup.length) return toast("info", t("No duplicates"));
           deleteProfiles(dup.map((p) => p.id));
-          toast("success", `${t("Removed")} ${dup.length}`);
         },
       },
       { label: t("Copy all links"), icon: "copy", run: async () => (await clipboardWrite(g.profiles.map(toLink).filter(Boolean).join("\n")), toast("success", t("Links copied"))) },
@@ -148,7 +132,7 @@ export default function Profiles() {
   };
 
   const addMenu = (): MenuItem[] => [
-    { label: t("Paste from clipboard"), icon: "clipboard", run: pasteImport },
+    { label: t("Paste from clipboard"), icon: "clipboard", run: importFromClipboard },
     { label: t("Import links / file…"), icon: "download", run: () => setImporting(true) },
     { label: t("Add server manually"), icon: "edit", run: () => setEditing({}) },
     { sep: true, label: "" },
@@ -166,11 +150,12 @@ export default function Profiles() {
     const e = subInfo()?.expire;
     if (!e) return null;
     const days = Math.floor((e * 1000 - Date.now()) / 86_400_000);
+    if (days > 3650) return null; // how providers say "never"
     return days < 0 ? t("Expired") : `${days} ${t("days left")}`;
   };
 
   return (
-    <div class="content fill fade-in" onKeyDown={(e) => e.key === "v" && (e.ctrlKey || e.metaKey) && !(e.target instanceof HTMLInputElement) && pasteImport()} tabindex={-1}>
+    <div class="content fill fade-in">
       <div class="page-head">
         <div class="grow">
           <h1 class="page-title">{t("Servers")}</h1>
@@ -178,7 +163,7 @@ export default function Profiles() {
             {totalServers()} {t(totalServers() === 1 ? "server in" : "servers in")} {data.groups.length} {t(data.groups.length === 1 ? "group" : "groups")}
           </div>
         </div>
-        <button class="btn" onClick={pasteImport} title="Ctrl+V">
+        <button class="btn" onClick={importFromClipboard} title="Ctrl+V">
           <Icon name="clipboard" size={15} />
           {t("Paste")}
         </button>
@@ -216,7 +201,7 @@ export default function Profiles() {
                 {subInfo()?.title ?? group()!.name}
               </span>
               <span class="faint" style={{ "font-size": "12px" }}>
-                <Show when={subInfo()?.total} fallback={<span>{t("Updated")} {formatAgo(group()!.updatedAt)}</span>}>
+                <Show when={subInfo()?.total} fallback={<span>{t("Updated")} {ago(group()!.updatedAt)}</span>}>
                   {formatBytes((subInfo()!.upload ?? 0) + (subInfo()!.download ?? 0))} / {formatBytes(subInfo()!.total!)}
                 </Show>
               </span>
@@ -224,6 +209,11 @@ export default function Profiles() {
             <Show when={subInfo()?.total}>
               <div class="usage-bar">
                 <div style={{ width: `${usagePct()}%` }} />
+              </div>
+            </Show>
+            <Show when={subInfo()?.announce}>
+              <div class="faint selectable" style={{ "font-size": "12px", "margin-top": "4px", "white-space": "pre-line" }}>
+                {subInfo()!.announce!.slice(0, 300)}
               </div>
             </Show>
             <Show when={group()!.error}>
@@ -237,8 +227,13 @@ export default function Profiles() {
           </Show>
           <Show when={subInfo()?.total}>
             <span class="faint" style={{ "font-size": "12px", "white-space": "nowrap" }}>
-              {t("Updated")} {formatAgo(group()!.updatedAt)}
+              {t("Updated")} {ago(group()!.updatedAt)}
             </span>
+          </Show>
+          <Show when={/^https?:\/\//i.test(subInfo()?.webPage ?? "")}>
+            <button class="btn ghost icon sm" onClick={() => openUrl(subInfo()!.webPage!)} title={t("Open the provider's website")}>
+              <Icon name="globe" size={14} />
+            </button>
           </Show>
           <button class="btn sm" onClick={() => updateSubscription(group()!.id)} disabled={updatingGroups().has(group()!.id)}>
             <Icon name="refresh" size={14} class={updatingGroups().has(group()!.id) ? "spin" : ""} />
@@ -284,7 +279,7 @@ export default function Profiles() {
               <p>{query() ? t("Try a different search.") : t("Copy a share link or subscription URL and press Paste — or add one manually.")}</p>
               <Show when={!query()}>
                 <div class="row" style={{ "margin-top": "6px" }}>
-                  <button class="btn primary" onClick={pasteImport}>
+                  <button class="btn primary" onClick={importFromClipboard}>
                     <Icon name="clipboard" size={15} />
                     {t("Paste from clipboard")}
                   </button>
@@ -298,6 +293,20 @@ export default function Profiles() {
           </div>
         }
       >
+        <Show when={autoAvailable(group()) && !query()}>
+          <div class="prow auto-row" classList={{ selected: settings.selectedProfile === auto() }} onClick={() => selectProfile(auto())} onDblClick={() => useProfile(auto())}>
+            <span class="radio" />
+            <span class="badge proto accent">
+              <Icon name="zap" size={12} />
+            </span>
+            <div class="grow">
+              <div class="pname">{t("Auto")}</div>
+              <div class="paddr ellipsis">
+                {settings.selectedProfile === auto() && autoNow() ? `${t("Using")} ${findProfile(autoNow())?.name ?? ""}` : t("Always the fastest server of this group")}
+              </div>
+            </div>
+          </div>
+        </Show>
         <VirtualList items={list()} rowHeight={52} class="list" scrollTo={selectedIndex()}>
           {(p, i) => (
             <div
@@ -305,8 +314,8 @@ export default function Profiles() {
               classList={{ selected: p()?.id === settings.selectedProfile }}
               style={{ top: `${i * 52}px` }}
               onClick={() => p() && selectProfile(p()!.id)}
-              onDblClick={() => p() && use(p()!)}
-              onContextMenu={(e) => p() && openMenu(e, rowMenu(e, p()!))}
+              onDblClick={() => p() && useProfile(p()!.id)}
+              onContextMenu={(e) => p() && openMenu(e, rowMenu(p()!))}
             >
               <Show when={p()}>
                 {(pr) => (
@@ -320,6 +329,11 @@ export default function Profiles() {
                       <div class="paddr ellipsis">{address(pr())}</div>
                     </div>
                     <div class="tags">
+                      <Show when={brokenReason(pr())}>
+                        <span class="badge err" title={brokenReason(pr())}>
+                          {t("unusable")}
+                        </span>
+                      </Show>
                       <For each={describe(pr().outbound).slice(0, 3)}>{(d) => <span class="badge">{d}</span>}</For>
                     </div>
                     <div class="row-actions">
@@ -332,7 +346,7 @@ export default function Profiles() {
                       <button class="btn ghost icon sm" title={t("Edit")} onClick={(e) => (e.stopPropagation(), setEditing({ profile: pr() }))}>
                         <Icon name="edit" size={14} />
                       </button>
-                      <button class="btn ghost icon sm" onClick={(e) => openMenu(e, rowMenu(e, pr()))}>
+                      <button class="btn ghost icon sm" title={t("More")} onClick={(e) => openMenu(e, rowMenu(pr()))}>
                         <Icon name="more" size={14} />
                       </button>
                     </div>

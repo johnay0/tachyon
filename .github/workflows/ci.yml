@@ -59,10 +59,22 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf dbus libglib2.0-bin gsettings-desktop-schemas
       - run: npm ci
       - run: npx vite build
       - run: node scripts/fetch-core.mjs ${{ matrix.target }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - run: cargo clippy --manifest-path src-tauri/Cargo.toml --locked -- -D warnings
+      - run: cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
+      - name: Tests
+        if: runner.os != 'Windows' # Tauri's test binaries lack the manifest Windows needs to start them
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+      # These change real system settings, which is fine on a machine that is thrown away.
+      - name: System proxy is restored (Linux)
+        if: runner.os == 'Linux'
+        run: GSETTINGS_BACKEND=keyfile XDG_CONFIG_HOME=$(mktemp -d) dbus-run-session -- cargo test --manifest-path src-tauri/Cargo.toml --locked -- --ignored
+      - name: System proxy is restored (Windows, macOS)
+        if: runner.os != 'Linux'
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --test system_proxy -- --include-ignored
+        env:
+          TACHYON_TEST_SYSTEM_PROXY: "1"

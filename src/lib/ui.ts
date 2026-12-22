@@ -44,4 +44,5 @@ export function confirmDialog(spec: Omit<DialogSpec, "resolve">): Promise<boolea
   );
 }
 
-export const [tunDialog, setTunDialog] = createSignal(false);
+/** Why permission for TUN is being asked: flipping the switch, or a connect that needs it. */
+export const [tunDialog, setTunDialog] = createSignal<"" | "enable" | "connect">("");

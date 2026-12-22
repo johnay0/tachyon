@@ -1,12 +1,12 @@
-import { createSignal, onCleanup, Show } from "solid-js";
+import { createSignal, For, onCleanup, Show } from "solid-js";
 import { Icon } from "../components/Icon";
 import { Seg, Switch, Latency } from "../components/ui";
 import { TrafficChart } from "../components/Chart";
 import {
-  connections, exitInfo, exitLoading, groupOfProfile, history, lastError, memory, selectedProfile, settings, speed, startedAt,
-  status, testing, totals, runningTun,
+  autoNow, connections, exitInfo, exitLoading, findProfile, groupOfProfile, history, isAuto, lastError, memory, runningInbound, runningTun,
+  selectedProfile, settings, speed, startedAt, status, testing, totals,
 } from "../lib/store";
-import { connect, refreshExitInfo, setMode, setSystemProxy, setTun, testProfiles, toggle } from "../lib/engine";
+import { connect, profileName, refreshExitInfo, setMode, setSystemProxy, setTun, testProfiles, toggle } from "../lib/engine";
 import { setPage } from "../lib/ui";
 import { t } from "../lib/i18n";
 import { flagEmoji, formatBytes, formatDuration, formatSpeed, nameFlag } from "../lib/util";
@@ -19,6 +19,9 @@ export default function Home() {
   onCleanup(() => clearInterval(timer));
 
   const p = selectedProfile;
+  const flagOf = (name: string) => nameFlag(name);
+  /** The real server behind the selection: Auto resolves to whatever it uses right now. */
+  const actual = () => (isAuto(settings.selectedProfile) ? findProfile(autoNow()) : p());
   const running = () => status() === "running";
   const busy = () => status() === "starting" || status() === "stopping";
 
@@ -36,7 +39,7 @@ export default function Home() {
       <div class="page-head">
         <div class="grow">
           <h1 class="page-title">{t("Dashboard")}</h1>
-          <div class="page-sub">{running() ? `${t("Routing")}: ${t(settings.mode === "rule" ? "Rule-based" : settings.mode === "global" ? "Global" : "Direct")} · ${runningTun() ? "TUN" : t("Mixed proxy")} 127.0.0.1:${settings.mixedPort}` : t("Fast, private, under your control.")}</div>
+          <div class="page-sub">{running() ? `${t("Routing")}: ${t(settings.mode === "rule" ? "Rule-based" : settings.mode === "global" ? "Global" : "Direct")} · ${runningTun() ? "TUN" : t("Mixed proxy")} 127.0.0.1:${runningInbound()?.port ?? settings.mixedPort}` : t("Fast, private, under your control.")}</div>
         </div>
       </div>
       <div class="home">
@@ -59,7 +62,7 @@ export default function Home() {
               <Show
                 when={running()}
                 fallback={
-                  <Show when={status() === "error" && lastError()} fallback={<span>{t("Tap to connect")}</span>}>
+                  <Show when={status() === "error" && lastError()} fallback={<span>{t("Click to connect")}</span>}>
                     <span style={{ color: "var(--err)" }} class="ellipsis" title={lastError()}>
                       {lastError().slice(0, 90)}
                     </span>
@@ -90,32 +93,40 @@ export default function Home() {
           >
             {(prof) => (
               <button class="current" onClick={() => setPage("profiles")}>
-                <div class="flag">{nameFlag(prof().name) ?? <Icon name="globe" size={18} />}</div>
+                <div class="flag">{flagOf(actual()?.name ?? "") ?? <Icon name={isAuto(prof().id) ? "zap" : "globe"} size={18} />}</div>
                 <div class="grow" style={{ "min-width": 0 }}>
                   <div class="ellipsis" style={{ "font-weight": 600 }}>
-                    {nameFlag(prof().name) ? prof().name.replace(nameFlag(prof().name)!, "").trim() : prof().name}
+                    {isAuto(prof().id)
+                      ? `${t("Auto")}${actual() ? ` · ${actual()!.name.replace(flagOf(actual()!.name) ?? "", "").trim()}` : ""}`
+                      : profileName(prof().id).replace(flagOf(prof().name) ?? "", "").trim()}
                   </div>
                   <div class="row" style={{ gap: "6px", "margin-top": "3px" }}>
-                    <span class="badge accent">{PROTOCOL_LABEL[prof().outbound.type] ?? prof().outbound.type}</span>
-                    {describe(prof().outbound)
-                      .slice(0, 2)
-                      .map((d) => (
-                        <span class="badge">{d}</span>
-                      ))}
+                    <Show when={actual()}>
+                      {(a) => (
+                        <>
+                          <span class="badge accent">{PROTOCOL_LABEL[a().outbound.type] ?? a().outbound.type}</span>
+                          <For each={describe(a().outbound).slice(0, 2)}>{(d) => <span class="badge">{d}</span>}</For>
+                        </>
+                      )}
+                    </Show>
                     <span class="faint ellipsis" style={{ "font-size": "11.5px" }}>
                       {groupOfProfile(prof().id)?.name}
                     </span>
                   </div>
                 </div>
-                <span
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    testProfiles([prof().id]);
-                  }}
-                  title={t("Test latency")}
-                >
-                  <Latency value={prof().latency} testing={testing().has(prof().id)} />
-                </span>
+                <Show when={actual()}>
+                  {(a) => (
+                    <span
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        testProfiles([a().id]);
+                      }}
+                      title={t("Test latency")}
+                    >
+                      <Latency value={a().latency} testing={testing().has(a().id)} />
+                    </span>
+                  )}
+                </Show>
               </button>
             )}
           </Show>

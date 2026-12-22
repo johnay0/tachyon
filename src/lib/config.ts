@@ -2,9 +2,11 @@
 // typed DNS servers, rule actions, endpoints, no legacy special outbounds).
 import type { Outbound, Profile, RouteRule, Routing, Settings } from "./types";
 import { ADS_RULESET, PRIVATE_CIDRS, ruleSetFor, type RuleSetRef } from "./presets";
-import { clone, isIP, prune } from "./util";
+import { clone, isCidr, isIP, prune } from "./util";
 
 export const CLASH_MODE = { rule: "Rule", global: "Global", direct: "Direct" } as const;
+
+export const AUTO = "auto";
 
 export interface BuildInput {
   settings: Settings;
@@ -13,7 +15,10 @@ export interface BuildInput {
   profiles: Profile[];
   /** Lookup for chain hops (all groups). */
   lookup: (id: string) => Profile | undefined;
+  /** Profile id, or AUTO for the fastest server of the group. */
   selected: string;
+  /** Profiles sing-box refused to load. One bad server must not take the group down. */
+  skip?: ReadonlySet<string>;
   tun: boolean;
   api: { port: number; secret: string };
   /** Local path of a downloaded rule-set, or undefined when not available. */
@@ -36,11 +41,14 @@ export function expandProfile(p: Profile, lookup: (id: string) => Profile | unde
   const endpoints: any[] = [];
   const push = (o: any) => (isEndpoint(o) ? endpoints : outbounds).push(o);
   if (p.outbound.type === "chain") {
+    // A shorter chain is not a harmless fallback: it would exit from a different server.
     const hops = (p.chain ?? []).map(lookup).filter((x): x is Profile => !!x && x.outbound.type !== "chain");
     if (hops.length === 0) throw new Error(`chain "${p.name}" has no valid hops`);
+    if (hops.length < p.chain!.length) throw new Error(`chain "${p.name}" uses a server that was deleted`);
     hops.forEach((hop, i) => {
       const t = i === hops.length - 1 ? tag : `${tag}~${i}`;
       const o: any = { ...clone(hop.outbound), tag: t };
+      delete o.detour;
       if (i > 0) o.detour = `${tag}~${i - 1}`;
       push(o);
     });
@@ -53,6 +61,15 @@ export function expandProfile(p: Profile, lookup: (id: string) => Profile | unde
 }
 
 // ───────────────────────────── DNS ─────────────────────────────
+
+const DNS_TYPES = ["udp", "tcp", "tls", "https", "h3", "quic"];
+
+/** True when `addr` is something dnsServer() can turn into a usable server. */
+export function isDnsAddress(addr: string): boolean {
+  const s = dnsServer(addr, "x");
+  if (s.type === "local" || s.type === "dhcp") return true;
+  return DNS_TYPES.includes(s.type) && /^[a-z0-9.:_-]+$/i.test(s.server) && !(s.server_port > 65535);
+}
 
 export function dnsServer(addr: string, tag: string, detour?: string): any {
   const a = addr.trim();
@@ -109,46 +126,70 @@ interface Compiled {
   dns: any;
   hasIp: boolean;
   refs: RuleSetRef[];
+  /** Some matcher could not be used (rule-set not downloaded, typo). */
+  partial: boolean;
+}
+
+const MATCHER_ALIAS: Record<string, string> = { full: "domain", domain_suffix: "suffix", regexp: "regex", cidr: "ip" };
+const MATCHER_KINDS = new Set(["domain", "suffix", "keyword", "regex", "ip", "geosite", "geoip", "ruleset", "process", "path", "port", "network", "protocol"]);
+
+/** sing-box uses Go's regular expressions: inline flags are fine, lookaround and backreferences are not. */
+function isGoRegex(re: string): boolean {
+  if (/\(\?<?[=!]|\\[1-9]/.test(re)) return false;
+  try {
+    return !!new RegExp(re.replace(/\(\?[imsU-]+\)/g, "").replace(/\(\?[imsU-]+:/g, "(?:").replace(/\(\?P</g, "(?<"));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Split one matcher line into kind and value. Things people paste without a prefix are
+ * understood too: `example.com`, `*.example.com`, `1.1.1.1`, `10.0.0.0/8`, a page URL or
+ * a rule-set URL. Returns null for blank lines and comments, `unknown` for typos.
+ */
+export function parseMatcher(raw: string): { kind: string; val: string } | null {
+  const line = raw.trim();
+  if (!line || line.startsWith("#")) return null;
+  const domain = (v: string) => v.replace(/^\*?\./, "").toLowerCase();
+  if (isCidr(line)) return { kind: "ip", val: line };
+  if (/^https?:\/\//i.test(line)) {
+    if (/\.(srs|json)([?#]|$)/i.test(line)) return { kind: "ruleset", val: line };
+    const host = line.replace(/^https?:\/\/(?:[^/@]*@)?/i, "").match(/^(\[[^\]]+\]|[^/:?#]+)/)?.[1].replace(/^\[|\]$/g, "") ?? "";
+    return isIP(host) ? { kind: "ip", val: host } : { kind: "suffix", val: domain(host) };
+  }
+  const i = line.indexOf(":");
+  if (i < 0) return { kind: /^[\d.]+(\/|$)/.test(line) ? "unknown" : "suffix", val: domain(line) }; // "10.0.0.300"
+  const prefix = line.slice(0, i).trim().toLowerCase();
+  const kind = MATCHER_ALIAS[prefix] ?? prefix;
+  const val = line.slice(i + 1).trim();
+  if (!MATCHER_KINDS.has(kind) || !val) return { kind: "unknown", val: line };
+  if (kind === "ip" && val !== "private" && !isCidr(val)) return { kind: "unknown", val: line };
+  if (kind === "port" && (!/^(\d+|\d*[-:]\d+|\d+[-:]\d*)$/.test(val) || val.split(/[-:]/).some((n) => Number(n) > 65535))) return { kind: "unknown", val: line };
+  if (kind === "regex" && !isGoRegex(val)) return { kind: "unknown", val: line };
+  if (kind === "suffix") return { kind, val: domain(val) };
+  return { kind, val: kind === "domain" || kind === "keyword" ? val.toLowerCase() : val };
 }
 
 const add = (obj: any, k: string, v: any) => ((obj[k] ??= []).push(v), obj);
 
 export function compileMatchers(match: string[], routing: Routing, ruleSetPath: BuildInput["ruleSetPath"], missing: RuleSetRef[]): Compiled {
-  const c: Compiled = { dest: {}, process: {}, port: {}, misc: {}, dns: {}, hasIp: false, refs: [] };
+  const c: Compiled = { dest: {}, process: {}, port: {}, misc: {}, dns: {}, hasIp: false, refs: [], partial: false };
   for (const raw of match) {
-    const line = raw.trim();
-    if (!line || line.startsWith("#")) continue;
-    const i = line.indexOf(":");
-    let kind = i > 0 ? line.slice(0, i).toLowerCase() : "suffix";
-    let val = i > 0 ? line.slice(i + 1).trim() : line;
-    // tolerate bare CIDRs / IPs and full URLs
-    if (i < 0 && /^[\d.:a-f]+\/\d+$/i.test(line)) kind = "ip";
-    if (/^https?$/.test(kind)) {
-      kind = "ruleset";
-      val = line;
-    }
+    const m = parseMatcher(raw);
+    if (!m) continue;
+    const { kind, val } = m;
     switch (kind) {
       case "domain":
-      case "full":
-        add(c.dest, "domain", val);
-        add(c.dns, "domain", val);
-        break;
       case "suffix":
-      case "domain_suffix":
-        add(c.dest, "domain_suffix", val.replace(/^\./, ""));
-        add(c.dns, "domain_suffix", val.replace(/^\./, ""));
-        break;
       case "keyword":
-        add(c.dest, "domain_keyword", val);
-        add(c.dns, "domain_keyword", val);
+      case "regex": {
+        const field = kind === "domain" ? "domain" : `domain_${kind}`;
+        add(c.dest, field, val);
+        add(c.dns, field, val);
         break;
-      case "regex":
-      case "regexp":
-        add(c.dest, "domain_regex", val);
-        add(c.dns, "domain_regex", val);
-        break;
+      }
       case "ip":
-      case "cidr":
         if (val === "private") c.dest.ip_is_private = true;
         else add(c.dest, "ip_cidr", val.includes("/") ? val : val.includes(":") ? `${val}/128` : `${val}/32`);
         c.hasIp = true;
@@ -159,6 +200,7 @@ export function compileMatchers(match: string[], routing: Routing, ruleSetPath: 
         const ref = ruleSetFor(`${kind}:${val}`, routing.mirror);
         if (!ref) break;
         if (!ruleSetPath(ref)) {
+          c.partial = true;
           if (!missing.some((m) => m.tag === ref.tag)) missing.push(ref);
           break;
         }
@@ -185,6 +227,8 @@ export function compileMatchers(match: string[], routing: Routing, ruleSetPath: 
       case "protocol":
         add(c.misc, "protocol", val.toLowerCase());
         break;
+      default:
+        c.partial = true;
     }
   }
   return c;
@@ -205,7 +249,9 @@ export function buildConfig(input: BuildInput): BuildResult {
   const outbounds: any[] = [];
   const endpoints: any[] = [];
   const tags: string[] = [];
+  const skip = input.skip;
   for (const p of profiles) {
+    if (skip && p.id !== input.selected && (skip.has(p.id) || p.chain?.some((id) => skip.has(id)))) continue;
     try {
       const ex = expandProfile(p, input.lookup);
       outbounds.push(...ex.outbounds);
@@ -216,12 +262,13 @@ export function buildConfig(input: BuildInput): BuildResult {
       if (p.id === input.selected) throw e;
     }
   }
+  // Never "connect" with nothing but the direct route.
+  if (!tags.length) throw new Error("no usable servers in this group");
   const auto = s.autoSelect && tags.length > 1;
   let selected = input.selected;
-  if (selected !== "auto" && !tags.includes(selected)) selected = tags[0] ?? "direct";
-  if (selected === "auto" && !auto) selected = tags[0] ?? "direct";
-  const selectorMembers = [...(auto ? ["auto"] : []), ...tags];
-  if (selectorMembers.length === 0) selectorMembers.push("direct");
+  if (selected !== AUTO && !tags.includes(selected)) selected = tags[0];
+  if (selected === AUTO && !auto) selected = tags[0];
+  const selectorMembers = [...(auto ? [AUTO] : []), ...tags];
   const head: any[] = [
     {
       type: "selector",
@@ -234,7 +281,7 @@ export function buildConfig(input: BuildInput): BuildResult {
   if (auto) {
     head.push({
       type: "urltest",
-      tag: "auto",
+      tag: AUTO,
       outbounds: tags,
       url: s.testUrl,
       interval: "10m",
@@ -273,8 +320,12 @@ export function buildConfig(input: BuildInput): BuildResult {
     if (hasDest) rules.push({ ...c.dest, ...misc, ...act });
     if (Object.keys(c.process).length) rules.push({ ...c.process, ...misc, ...act });
     if (Object.keys(c.port).length) rules.push({ ...c.port, ...misc, ...act });
-    if (!hasDest && !Object.keys(c.process).length && !Object.keys(c.port).length && Object.keys(misc).length) rules.push({ ...misc, ...act });
-    if (Object.keys(c.dns).length) {
+    // Without its missing rule-set, "geosite:x + network:udp" would match all UDP.
+    const onlyMisc = !hasDest && !Object.keys(c.process).length && !Object.keys(c.port).length && Object.keys(misc).length;
+    if (onlyMisc && !c.partial) rules.push({ ...misc, ...act });
+    // "Block UDP to youtube.com" must not stop the name from resolving for TCP, and a DNS
+    // query cannot tell which one is about to follow.
+    if (Object.keys(c.dns).length && !Object.keys(misc).length) {
       if (rule.outbound === "block") dnsRules.push({ ...c.dns, action: "reject" });
       else dnsRules.push({ ...c.dns, action: "route", server: rule.outbound === "direct" ? "dns-direct" : "dns-remote" });
     }
@@ -392,11 +443,29 @@ export function requiredRuleSets(routing: Routing): RuleSetRef[] {
   const lines = routing.rules.filter((r) => r.enabled).flatMap((r) => r.match);
   if (routing.blockAds) lines.push(ADS_RULESET);
   for (const l of lines) {
-    const k = l.slice(0, l.indexOf(":")).toLowerCase();
-    if (k === "geosite" || k === "geoip" || k === "ruleset" || /^https?$/.test(k)) {
-      const ref = ruleSetFor(/^https?$/.test(k) ? `ruleset:${l}` : l, routing.mirror);
-      if (ref) out.set(ref.tag, ref);
-    }
+    const m = parseMatcher(l);
+    const ref = m && ["geosite", "geoip", "ruleset"].includes(m.kind) ? ruleSetFor(`${m.kind}:${m.val}`, routing.mirror) : null;
+    if (ref) out.set(ref.tag, ref);
   }
   return [...out.values()];
 }
+
+/**
+ * Which profile a sing-box start-up error is about. Errors name the outbound by position
+ * (`initialize outbound[3]: …`, `outbounds[3].tls: …`) or by tag (`… for outbound[abc]`,
+ * `start endpoint/wireguard[abc]: …`).
+ */
+export function offendingProfile(msg: string, config: any): string | undefined {
+  const m = msg.match(/(outbound|endpoint)(?:s|\/[\w-]+)?\[([^\]]+)\]/);
+  if (!m) return undefined;
+  const list: any[] = (m[1] === "outbound" ? config.outbounds : config.endpoints) ?? [];
+  const tag = list.some((o) => o.tag === m[2]) ? m[2] : /^\d+$/.test(m[2]) ? list[parseInt(m[2], 10)]?.tag : undefined;
+  return tag?.split("~")[0];
+}
+
+/** Strip the log prefix and position from a sing-box error. */
+export const configErrorReason = (msg: string) =>
+  msg
+    .replace(/^.*?(?:FATAL|ERROR|PANIC)(?:\[\d+\])?\s*/s, "")
+    .replace(/^.*?(?:outbound|endpoint)(?:s|\/[\w-]+)?\[[^\]]+\][:.]?\s*/, "")
+    .replace(/[:\s]+$/, "");
