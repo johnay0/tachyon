@@ -39,18 +39,40 @@ export function Seg<T extends string>(props: { value: T; options: { value: T; la
   );
 }
 
-export function Modal(props: { title: JSX.Element; onClose: () => void; children: JSX.Element; footer?: JSX.Element; size?: "wide" | "narrow"; icon?: JSX.Element }) {
-  const onKey = (e: KeyboardEvent) => e.key === "Escape" && props.onClose();
-  onMount(() => window.addEventListener("keydown", onKey));
-  onCleanup(() => window.removeEventListener("keydown", onKey));
+const modals: symbol[] = [];
+/** True while a dialog is open; global shortcuts stay out of its way. */
+export const modalOpen = () => modals.length > 0;
+
+export function Modal(props: { title: JSX.Element; onClose: () => void; onSubmit?: () => void; children: JSX.Element; footer?: JSX.Element; size?: "wide" | "narrow"; icon?: JSX.Element }) {
+  const me = Symbol();
+  let box: HTMLDivElement | undefined;
+  const onKey = (e: KeyboardEvent) => {
+    if (modals.at(-1) !== me) return; // only the topmost dialog reacts
+    if (e.key === "Escape") props.onClose();
+    else if (e.key === "Enter" && props.onSubmit && !e.isComposing && e.target instanceof HTMLInputElement) {
+      e.preventDefault();
+      e.target.dispatchEvent(new Event("change", { bubbles: true })); // fields that save on change
+      props.onSubmit();
+    }
+  };
+  onMount(() => {
+    modals.push(me);
+    window.addEventListener("keydown", onKey);
+    // the autofocus attribute only works on page load
+    box?.querySelector<HTMLElement>("[autofocus]")?.focus();
+  });
+  onCleanup(() => {
+    modals.splice(modals.indexOf(me), 1);
+    window.removeEventListener("keydown", onKey);
+  });
   return (
     <Portal>
       <div class="overlay" onMouseDown={(e) => e.target === e.currentTarget && props.onClose()}>
-        <div class={`modal ${props.size ?? ""}`} role="dialog">
+        <div class={`modal ${props.size ?? ""}`} role="dialog" aria-modal="true" ref={box}>
           <div class="modal-head">
             {props.icon}
             <h2>{props.title}</h2>
-            <button class="btn ghost icon sm" onClick={props.onClose} aria-label="Close">
+            <button class="btn ghost icon sm" onClick={props.onClose} aria-label={t("Close")}>
               <Icon name="x" size={16} />
             </button>
           </div>
@@ -111,7 +133,7 @@ export function ConfirmHost() {
               <button class="btn" onClick={() => d().resolve(false)}>
                 {d().cancel ?? t("Cancel")}
               </button>
-              <button class={`btn ${d().danger ? "danger solid" : "primary"}`} onClick={() => d().resolve(true)} autofocus>
+              <button class={`btn ${d().danger ? "danger solid" : "primary"}`} onClick={() => d().resolve(true)} autofocus={!d().danger}>
                 {d().confirm ?? t("OK")}
               </button>
             </>

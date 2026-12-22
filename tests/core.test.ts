@@ -1,8 +1,8 @@
 import { describe, it, expect, beforeAll } from "vitest";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, writeFileSync, readdirSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { check, haveCore, SB, work } from "./core-bin";
 import { parseLink, toLink, parseURI } from "../src/lib/links";
 import { parseImport, parseSubInfo } from "../src/lib/subscription";
 import { buildConfig, buildTestConfig, dnsServer, requiredRuleSets } from "../src/lib/config";
@@ -10,26 +10,6 @@ import { DEFAULT_ROUTING, DEFAULT_SETTINGS, presetRules } from "../src/lib/prese
 import type { Profile, Routing } from "../src/lib/types";
 import { b64encode } from "../src/lib/util";
 import { LINKS, UNSUPPORTED, CLASH_YAML, SINGBOX_JSON, UUID } from "./fixtures";
-
-const binDir = join(__dirname, "..", "src-tauri", "binaries");
-const SB =
-  process.env.SINGBOX_BIN ||
-  (existsSync(binDir) ? readdirSync(binDir).filter((f) => f.startsWith("tachyon-sing-box-")).map((f) => join(binDir, f))[0] : undefined);
-const haveCore = !!SB && existsSync(SB);
-const work = mkdtempSync(join(tmpdir(), "tachyon-test-"));
-
-function check(config: any) {
-  const file = join(work, `c-${Math.random().toString(36).slice(2)}.json`);
-  writeFileSync(file, JSON.stringify(config, null, 2));
-  try {
-    execFileSync(SB!, ["check", "-c", file, "-D", work, "--disable-color"], {
-      stdio: "pipe",
-      env: { ...process.env, LD_LIBRARY_PATH: join(__dirname, "..", "src-tauri", "resources") },
-    });
-  } catch (e: any) {
-    throw new Error(`sing-box check failed:\n${e.stderr?.toString() || e.message}\nconfig: ${file}`);
-  }
-}
 
 const ruleSetDir = join(work, "rules");
 const ruleSetPath = (ref: { tag: string }) => join(ruleSetDir, `${ref.tag}.srs`);

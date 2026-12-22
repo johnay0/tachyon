@@ -246,7 +246,6 @@ function FieldInput(props: { f: F; obj: any; set: (path: string, v: any) => void
         <Match when={true}>
           <input
             class="input"
-            type={kind === "password" ? "text" : "text"}
             spellcheck={false}
             value={v() ?? ""}
             placeholder={props.f.placeholder}
@@ -349,6 +348,7 @@ export function ProfileEditor(props: { groupId: string; profile?: Profile; onClo
       title={isNew ? t("New server") : t("Edit server")}
       size="wide"
       onClose={props.onClose}
+      onSubmit={() => save()}
       footer={
         <>
           <button class="btn ghost" onClick={validate} disabled={checking() || type() === "chain"}>

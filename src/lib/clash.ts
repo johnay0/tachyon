@@ -26,13 +26,13 @@ export class ClashApi {
     return data as T;
   }
 
+  /** The member a selector / urltest group currently uses. */
+  now = async (group: string) => (await this.req<{ now?: string }>("GET", `/proxies/${encodeURIComponent(group)}`)).now ?? "";
   version = () => this.req<{ version: string }>("GET", "/version", undefined, 1500);
   select = (group: string, name: string) => this.req("PUT", `/proxies/${encodeURIComponent(group)}`, { name });
-  proxies = () => this.req<{ proxies: Record<string, { now?: string; all?: string[]; history?: { delay: number }[] }> }>("GET", "/proxies");
   setMode = (mode: string) => this.req("PATCH", "/configs", { mode });
   closeAll = () => this.req("DELETE", "/connections");
   close = (id: string) => this.req("DELETE", `/connections/${id}`);
-  flushDns = () => this.req("POST", "/cache/dns/flush").catch(() => {});
 
   async delay(name: string, url: string, timeout: number): Promise<number> {
     try {

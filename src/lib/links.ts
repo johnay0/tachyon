@@ -1,7 +1,7 @@
 // Share-link parsing and generation. Every parser produces a native sing-box
 // outbound object, so the rest of the app never needs protocol-specific glue.
 import type { Outbound, Profile } from "./types";
-import { b64decode, b64encode, safeDecode, splitList, tryB64, uid, prune } from "./util";
+import { b64decode, b64decodeBytes, b64encode, safeDecode, splitList, tryB64, uid, prune } from "./util";
 
 export interface ParsedURI {
   scheme: string;
@@ -10,6 +10,8 @@ export interface ParsedURI {
   pass: string;
   host: string;
   port: number;
+  /** Extra ports of a multi-port address such as `host:443,20000-30000` (Hysteria2). */
+  portRanges?: string;
   path: string;
   params: Record<string, string>;
   name: string;
@@ -46,19 +48,20 @@ export function parseURI(raw: string): ParsedURI {
     rest = rest.slice(0, slash);
   }
   let host = rest;
-  let port = 0;
+  let portText = "";
   if (host.startsWith("[")) {
     const end = host.indexOf("]");
     const after = host.slice(end + 1);
     host = host.slice(1, end);
-    if (after.startsWith(":")) port = parseInt(after.slice(1), 10);
+    if (after.startsWith(":")) portText = after.slice(1);
   } else {
     const c = host.lastIndexOf(":");
     if (c >= 0) {
-      port = parseInt(host.slice(c + 1), 10);
+      portText = host.slice(c + 1);
       host = host.slice(0, c);
     }
   }
+  const port = parseInt(portText, 10);
   const params: Record<string, string> = {};
   for (const part of query.split("&")) {
     if (!part) continue;
@@ -82,6 +85,7 @@ export function parseURI(raw: string): ParsedURI {
     pass: safeDecode(pass),
     host: safeDecode(host),
     port: isNaN(port) ? 0 : port,
+    portRanges: /^\d+([,-]\d+)+$/.test(portText) ? portText : undefined,
     path: safeDecode(path),
     params,
     name,
@@ -145,6 +149,33 @@ export function buildTransport(
   }
 }
 
+const FINGERPRINTS = ["chrome", "firefox", "safari", "edge", "ios", "android", "360", "qq", "randomized", "random"];
+
+/**
+ * Map a client fingerprint to one sing-box knows. Subscriptions use many spellings
+ * ("none", "HelloChrome_Auto", "chrome120"), and an unknown one is a fatal config error.
+ */
+export function utlsFingerprint(fp: unknown): string | undefined {
+  const s = String(fp ?? "").toLowerCase().replace(/^hello/, "");
+  return FINGERPRINTS.find((f) => s.startsWith(f));
+}
+
+/** `ech=` carries a raw base64 ECHConfigList, or a DNS hint when it is not one. */
+function buildEch(v: string): any {
+  const raw = v.replace(/\s/g, "");
+  try {
+    const bytes = b64decodeBytes(raw);
+    if (bytes.length > 4 && ((bytes[0] << 8) | bytes[1]) === bytes.length - 2)
+      return { enabled: true, config: ["-----BEGIN ECH CONFIGS-----", ...(raw.match(/.{1,64}/g) ?? []), "-----END ECH CONFIGS-----"] };
+  } catch {}
+  return { enabled: true }; // sing-box then looks the config up in DNS
+}
+
+function echParam(tls: any): string | undefined {
+  if (!tls?.ech?.enabled) return undefined;
+  return [tls.ech.config ?? []].flat().filter((l: string) => !l.startsWith("-----")).join("") || undefined;
+}
+
 export function buildTls(u: {
   security?: string;
   sni?: string;
@@ -162,14 +193,14 @@ export function buildTls(u: {
   if (u.insecure) tls.insecure = true;
   const alpn = splitList(u.alpn);
   if (alpn.length) tls.alpn = alpn;
-  const fp = u.fp && u.fp !== "none" ? u.fp : undefined;
+  const fp = utlsFingerprint(u.fp);
   if (sec === "reality") {
     tls.reality = prune({ enabled: true, public_key: u.pbk, short_id: u.sid });
     tls.utls = { enabled: true, fingerprint: fp || "chrome" };
   } else if (fp) {
     tls.utls = { enabled: true, fingerprint: fp };
   }
-  if (u.ech) tls.ech = { enabled: true, config: [u.ech] };
+  if (u.ech) tls.ech = buildEch(u.ech);
   return tls;
 }
 
@@ -238,7 +269,7 @@ function vmess(raw: string): { ob: Outbound; name: string } {
     if (transport === null) throw new UnsupportedError(`transport "${net}" is not supported by sing-box`);
     const tls = buildTls({
       security: j.tls,
-      sni: j.sni || (j.tls ? j.host?.split(",")[0] : undefined),
+      sni: j.sni || (j.tls && j.host ? String(j.host).split(",")[0] : undefined),
       alpn: j.alpn,
       fp: j.fp,
       insecure: truthy(String(j.allowInsecure ?? j.insecure ?? "")),
@@ -300,8 +331,10 @@ function shadowsocks(raw: string): { ob: Outbound; name: string } {
   if (!body.includes("@")) {
     const q = body.indexOf("?");
     const decoded = tryB64(q >= 0 ? body.slice(0, q) : body);
-    if (!decoded) throw new Error("invalid shadowsocks link");
-    body = decoded + (q >= 0 ? body.slice(q) : "");
+    // Decoded text is not percent-encoded, so the password may hold any URI delimiter.
+    const m = decoded?.match(/^([^:]+):(.*)@(\[[^\]]+\]|[^@:]+):(\d+)\/?$/s);
+    if (!m) throw new Error("invalid shadowsocks link");
+    body = `${encodeURIComponent(m[1])}:${encodeURIComponent(m[2])}@${m[3]}:${m[4]}${q >= 0 ? body.slice(q) : ""}`;
   }
   const u = parseURI("ss://" + body);
   let method = u.user;
@@ -336,9 +369,12 @@ function shadowsocks(raw: string): { ob: Outbound; name: string } {
 }
 
 function hysteria2(u: ParsedURI): Outbound {
-  const mport = p(u, "mport", "ports");
+  const mport = p(u, "mport", "ports") ?? u.portRanges;
   const obfs = p(u, "obfs");
   const pin = p(u, "pinSHA256", "pinsha256");
+  // Hysteria pins the whole certificate, sing-box only its public key. A link that
+  // relies on a pin we cannot check must not fall back to accepting any certificate.
+  const keyPin = pin && /^[A-Za-z0-9+/]{43}=$/.test(pin) ? pin : undefined;
   const ports = mport
     ? mport
         .split(",")
@@ -358,9 +394,9 @@ function hysteria2(u: ParsedURI): Outbound {
     tls: prune({
       enabled: true,
       server_name: p(u, "sni", "peer") || undefined,
-      insecure: truthy(p(u, "insecure", "allowInsecure")) || undefined,
+      insecure: (truthy(p(u, "insecure", "allowInsecure")) && (!pin || !!keyPin)) || undefined,
       alpn: splitList(p(u, "alpn")),
-      certificate_public_key_sha256: pin ? [pin] : undefined,
+      certificate_public_key_sha256: keyPin ? [keyPin] : undefined,
     }),
   });
 }
@@ -416,7 +452,7 @@ function anytls(u: ParsedURI): Outbound {
       server_name: p(u, "sni", "peer"),
       insecure: truthy(p(u, "insecure", "allowInsecure")) || undefined,
       alpn: splitList(p(u, "alpn")),
-      utls: p(u, "fp") ? { enabled: true, fingerprint: p(u, "fp") } : undefined,
+      utls: utlsFingerprint(p(u, "fp")) ? { enabled: true, fingerprint: utlsFingerprint(p(u, "fp")) } : undefined,
     }),
   });
 }
@@ -432,7 +468,14 @@ function socks(u: ParsedURI): Outbound {
   return prune({ type: "socks", server: u.host, server_port: u.port || 1080, version, username: user, password: pass });
 }
 
+/** `http(s)://` with credentials, or a bare host:port, is a proxy; anything else is a web page. */
+export function isProxyUrl(u: ParsedURI): boolean {
+  return !!u.userinfo || (!!u.port && (u.path === "" || u.path === "/") && !Object.keys(u.params).length);
+}
+
 function http(u: ParsedURI): Outbound {
+  // Subscriptions are full of ordinary web links ("https://t.me/channel").
+  if (!isProxyUrl(u)) throw new UnsupportedError("a web address, not a proxy link");
   return prune({
     type: "http",
     server: u.host,
@@ -627,6 +670,7 @@ function tlsParams(tls: any): Record<string, string | boolean | undefined> {
     pbk: tls.reality?.public_key,
     sid: tls.reality?.short_id,
     allowInsecure: tls.insecure ? "1" : undefined,
+    ech: echParam(tls),
   };
 }
 
@@ -680,6 +724,7 @@ export function toLink(pr: Profile): string | null {
         insecure: o.tls?.insecure ? "1" : undefined,
         obfs: o.obfs?.type,
         "obfs-password": o.obfs?.password,
+        pinSHA256: o.tls?.certificate_public_key_sha256?.[0],
         mport: o.server_ports?.map((r: string) => r.replace(":", "-")).join(","),
         alpn: o.tls?.alpn?.join(","),
       })}${frag}`;
@@ -706,6 +751,8 @@ export function toLink(pr: Profile): string | null {
       return `anytls://${encodeURIComponent(o.password)}@${hostPort(o.server, o.server_port)}${q({
         sni: o.tls?.server_name,
         insecure: o.tls?.insecure ? "1" : undefined,
+        alpn: o.tls?.alpn?.join(","),
+        fp: o.tls?.utls?.enabled ? o.tls.utls.fingerprint : undefined,
       })}${frag}`;
     case "socks": {
       const auth = o.username ? `${encodeURIComponent(o.username)}:${encodeURIComponent(o.password ?? "")}@` : "";

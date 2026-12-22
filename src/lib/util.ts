@@ -90,15 +90,6 @@ export function formatDuration(ms: number): string {
   return h > 0 ? `${h}:${pad(m)}:${pad(sec)}` : `${pad(m)}:${pad(sec)}`;
 }
 
-export function formatAgo(ts: number | undefined, now = Date.now()): string {
-  if (!ts) return "never";
-  const d = Math.max(0, now - ts) / 1000;
-  if (d < 60) return "just now";
-  if (d < 3600) return `${Math.floor(d / 60)}m ago`;
-  if (d < 86400) return `${Math.floor(d / 3600)}h ago`;
-  return `${Math.floor(d / 86400)}d ago`;
-}
-
 export function debounce<T extends (...a: any[]) => void>(fn: T, ms: number): T & { flush(): void } {
   let t: ReturnType<typeof setTimeout> | undefined;
   let pending: any[] | null = null;
@@ -153,16 +144,17 @@ export function isIP(host: string): boolean {
   return /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(":");
 }
 
+/** A bare IPv4/IPv6 address, optionally with a prefix length. */
+export function isCidr(s: string): boolean {
+  return /^(\d{1,3}(\.\d{1,3}){3}|[0-9a-f]*:[0-9a-f:.]*:[0-9a-f:.]*)(\/\d{1,3})?$/i.test(s);
+}
+
 export function splitList(s: string | undefined | null): string[] {
   if (!s) return [];
   return s
     .split(/[,\n]/)
     .map((x) => x.trim())
     .filter(Boolean);
-}
-
-export function deepClone<T>(v: T): T {
-  return JSON.parse(JSON.stringify(v));
 }
 
 /** Remove undefined / empty-string / empty-array / empty-object members recursively. */

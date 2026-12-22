@@ -1,15 +1,21 @@
 // Subscription / import body parsing: share-link lists (plain or base64),
 // sing-box JSON (full config, outbound arrays, single outbound), SIP008, and
 // Clash / mihomo YAML.
-import { load as yamlLoad } from "js-yaml";
+import { boolCoreTag, FAILSAFE_SCHEMA, load as yamlLoad, mergeTag, nullCoreTag, Schema } from "js-yaml";
 import type { Outbound, Profile, SubInfo } from "./types";
-import { LINK_RE, parseLink, defaultName, buildTransport, UnsupportedError, type ParseResult } from "./links";
-import { b64decode, prune, splitList, tryB64, uid } from "./util";
+import { LINK_RE, parseLink, parseURI, isProxyUrl, defaultName, buildTransport, utlsFingerprint, UnsupportedError, type ParseResult } from "./links";
+import { b64decode, prune, safeDecode, tryB64, uid } from "./util";
 
 const PROXY_TYPES = new Set([
   "socks", "http", "shadowsocks", "vmess", "trojan", "naive", "wireguard", "hysteria",
   "shadowtls", "vless", "tuic", "hysteria2", "anytls", "tor", "ssh",
 ]);
+
+/**
+ * Clash files are read with scalars kept as text. Passwords, UUIDs and Reality short IDs
+ * are often unquoted, and as YAML numbers `00123456` or `12e4` would come out changed.
+ */
+const CLASH_SCHEMA = new Schema([...FAILSAFE_SCHEMA.tags, nullCoreTag, boolCoreTag, mergeTag]);
 
 export function parseImport(body: string): ParseResult {
   const text = body.replace(/^﻿/, "").replace(/\u0000/g, "").trim();
@@ -17,9 +23,15 @@ export function parseImport(body: string): ParseResult {
   if (!text) return res;
 
   // JSON (sing-box / SIP008)
-  if (text.startsWith("{") || text.startsWith("[")) {
+  const json = text.replace(/^(?:(?:\/\/|#)[^\n]*\n\s*|\/\*[^]*?\*\/\s*)+/, ""); // may open with comments
+  if (json.startsWith("{") || json.startsWith("[")) {
     try {
-      const j = JSON.parse(stripJsonComments(text));
+      let j: any;
+      try {
+        j = JSON.parse(json);
+      } catch {
+        j = JSON.parse(stripJsonComments(json));
+      }
       if (fromJson(j, res)) return res;
     } catch {}
   }
@@ -27,7 +39,7 @@ export function parseImport(body: string): ParseResult {
   // Clash YAML
   if (/^\s*proxies\s*:/m.test(text)) {
     try {
-      const y: any = yamlLoad(text);
+      const y: any = yamlLoad(text, { schema: CLASH_SCHEMA });
       if (y && Array.isArray(y.proxies)) {
         for (const p of y.proxies) {
           try {
@@ -72,31 +84,28 @@ export function parseImport(body: string): ParseResult {
   return res;
 }
 
+/** Turn JSON-with-comments into JSON. Text inside strings is left alone. */
 export function stripJsonComments(s: string): string {
-  let out = "";
-  let inStr = false;
+  const out: string[] = [];
   for (let i = 0; i < s.length; i++) {
     const c = s[i];
-    if (inStr) {
-      out += c;
-      if (c === "\\") out += s[++i] ?? "";
-      else if (c === '"') inStr = false;
-      continue;
-    }
     if (c === '"') {
-      inStr = true;
-      out += c;
+      const start = i++;
+      while (i < s.length && s[i] !== '"') i += s[i] === "\\" ? 2 : 1;
+      out.push(s.slice(start, i + 1));
     } else if (c === "/" && s[i + 1] === "/") {
       while (i < s.length && s[i] !== "\n") i++;
-      out += "\n";
     } else if (c === "/" && s[i + 1] === "*") {
-      i += 2;
-      while (i < s.length && !(s[i] === "*" && s[i + 1] === "/")) i++;
-      i++;
-    } else out += c;
+      const end = s.indexOf("*/", i + 2);
+      i = end < 0 ? s.length : end + 1;
+    } else if (/\s/.test(c)) {
+      continue; // insignificant between tokens
+    } else {
+      if ((c === "}" || c === "]") && out.at(-1) === ",") out.pop(); // trailing comma
+      out.push(c);
+    }
   }
-  // trailing commas
-  return out.replace(/,(\s*[}\]])/g, "$1");
+  return out.join("");
 }
 
 function fromJson(j: any, res: ParseResult): boolean {
@@ -152,9 +161,9 @@ function clashTls(p: any, forceOn = false): any {
   if (sni) tls.server_name = sni;
   if (p["skip-cert-verify"]) tls.insecure = true;
   if (Array.isArray(p.alpn) && p.alpn.length) tls.alpn = p.alpn;
-  const fp = p["client-fingerprint"];
+  const fp = utlsFingerprint(p["client-fingerprint"]);
   if (p["reality-opts"]) {
-    tls.reality = prune({ enabled: true, public_key: p["reality-opts"]["public-key"], short_id: p["reality-opts"]["short-id"] });
+    tls.reality = prune({ enabled: true, public_key: p["reality-opts"]["public-key"], short_id: p["reality-opts"]["short-id"] ?? undefined });
     tls.utls = { enabled: true, fingerprint: fp || "chrome" };
   } else if (fp) tls.utls = { enabled: true, fingerprint: fp };
   return tls;
@@ -172,7 +181,7 @@ function clashTransport(p: any): any {
     case "ws": {
       t = buildTransport("ws", { path: ws.path, host: ws.headers?.Host ?? ws.headers?.host });
       if (ws["max-early-data"]) {
-        t.max_early_data = ws["max-early-data"];
+        t.max_early_data = Number(ws["max-early-data"]);
         t.early_data_header_name = ws["early-data-header-name"] || "Sec-WebSocket-Protocol";
       }
       if (ws["v2ray-http-upgrade"]) t = prune({ type: "httpupgrade", path: ws.path, host: ws.headers?.Host });
@@ -186,6 +195,19 @@ function clashTransport(p: any): any {
       return prune({ type: "http", host: http.headers?.Host, path: Array.isArray(http.path) ? http.path[0] : http.path, method: http.method });
   }
   throw new UnsupportedError(`network "${net}" is not supported by sing-box`);
+}
+
+const cidr = (ip: string | undefined, bits: number) => (ip ? (ip.includes("/") ? ip : `${ip}/${bits}`) : undefined);
+
+/** `[1, 2, 3]` or the same three bytes in base64. */
+function wgReserved(v: unknown): number[] | undefined {
+  if (Array.isArray(v)) return v.map(Number);
+  if (typeof v !== "string" || !v) return undefined;
+  try {
+    return [...atob(v)].map((c) => c.charCodeAt(0)).slice(0, 3);
+  } catch {
+    return undefined;
+  }
 }
 
 function fromClash(p: any): Profile | null {
@@ -238,7 +260,7 @@ function fromClash(p: any): Profile | null {
       ob = prune({ type: "trojan", ...base, password: String(p.password), tls: clashTls(p, true), transport: clashTransport(p) });
       break;
     case "hysteria2": {
-      const ports = p.ports ? String(p.ports).split(",").map((r: string) => r.trim().replace("-", ":")) : undefined;
+      const ports = p.ports ? String(p.ports).split(/[,/]/).map((r: string) => r.trim().replace("-", ":")).filter(Boolean) : undefined;
       ob = prune({
         type: "hysteria2",
         server: base.server,
@@ -290,8 +312,8 @@ function fromClash(p: any): Profile | null {
     case "wireguard":
       ob = prune({
         type: "wireguard",
-        mtu: p.mtu ?? 1408,
-        address: [p.ip && `${p.ip}/32`, p.ipv6 && `${p.ipv6}/128`].filter(Boolean),
+        mtu: Number(p.mtu) || 1408,
+        address: [cidr(p.ip, 32), cidr(p.ipv6, 128)].filter(Boolean),
         private_key: p["private-key"],
         peers: [
           prune({
@@ -300,7 +322,7 @@ function fromClash(p: any): Profile | null {
             public_key: p["public-key"],
             pre_shared_key: p["pre-shared-key"],
             allowed_ips: ["0.0.0.0/0", "::/0"],
-            reserved: p.reserved,
+            reserved: wgReserved(p.reserved),
           }),
         ],
       });
@@ -345,7 +367,7 @@ export function parseSubInfo(headers: Headers): SubInfo {
   const cd = headers.get("content-disposition");
   if (!info.title && cd) {
     const m = cd.match(/filename\*?=(?:UTF-8'')?"?([^";]+)"?/i);
-    if (m) info.title = decodeURIComponent(m[1]).replace(/\.(ya?ml|json|txt)$/i, "");
+    if (m) info.title = safeDecode(m[1]).replace(/\.(ya?ml|json|txt)$/i, "");
   }
   return prune(info);
 }
@@ -358,4 +380,32 @@ export function parseUpdateInterval(headers: Headers): number | undefined {
   return isFinite(n) && n > 0 ? Math.round(n * 60) : undefined;
 }
 
-export { splitList };
+// ───────────────────────────── subscription links ─────────────────────────────
+
+/**
+ * Recognize a line that points at a subscription: a plain URL, or one of the
+ * "import into app" links that providers put behind their buttons.
+ */
+export function subscriptionLink(line: string): { url: string; name: string } | null {
+  const s = line.trim();
+  if (!s || /\s/.test(s)) return null;
+  const isWeb = (u: string) => /^https?:\/\/[^/]/i.test(u);
+  const scheme = s.match(/^([a-z][a-z0-9+.-]*):\/\//i)?.[1].toLowerCase();
+  if (scheme === "http" || scheme === "https") {
+    const u = parseURI(s);
+    return u.host && !isProxyUrl(u) ? { url: s, name: "" } : null;
+  }
+  if (scheme === "sub") {
+    const url = tryB64(s.slice(6).split("#")[0]) ?? "";
+    return isWeb(url) ? { url, name: safeDecode(s.split("#")[1] ?? "") } : null;
+  }
+  if (scheme === "hiddify" && isWeb(s.slice("hiddify://import/".length))) {
+    const [url, name] = s.slice("hiddify://import/".length).split("#");
+    return { url, name: safeDecode(name ?? "") };
+  }
+  if (/^[a-z][a-z0-9+.-]*:\/\/(import-remote-profile|install-config|install-sub)\/?\?/i.test(s)) {
+    const u = parseURI(s);
+    return isWeb(u.params.url ?? "") ? { url: u.params.url, name: u.params.name || u.name } : null;
+  }
+  return null;
+}

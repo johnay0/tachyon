@@ -6,10 +6,10 @@ import type { Group, Profile } from "../lib/types";
 import { t } from "../lib/i18n";
 import { toLink } from "../lib/links";
 import { clipboardRead, clipboardWrite, native, pickFile } from "../lib/native";
-import { addSubscription, importText, updateSubscription } from "../lib/engine";
-import { mutateData, settings } from "../lib/store";
+import { addSubscription, importAndReport, updateSubscription } from "../lib/engine";
+import { mutateData, setSettings, settings } from "../lib/store";
 import { toast } from "../lib/ui";
-import { UA_PRESETS } from "../lib/presets";
+import { DEFAULT_SUB_INTERVAL, UA_PRESETS } from "../lib/presets";
 import { uid } from "../lib/util";
 
 export function ShareDialog(props: { profile: Profile; onClose: () => void }) {
@@ -63,20 +63,7 @@ export function ShareDialog(props: { profile: Profile; onClose: () => void }) {
 
 export function ImportDialog(props: { onClose: () => void }) {
   const [text, setText] = createSignal("");
-  const run = () => {
-    const r = importText(text());
-    if (r.added === -1) {
-      toast("info", t("Adding subscription…"));
-      props.onClose();
-      return;
-    }
-    if (r.added === 0) {
-      toast("error", t("Nothing to import"), r.skipped ? `${r.skipped} ${t("entries were not recognized or are unsupported")}` : undefined);
-      return;
-    }
-    toast("success", `${t("Imported")} ${r.added} ${t("servers")}`, r.skipped ? `${r.skipped} ${t("skipped")}` : undefined);
-    props.onClose();
-  };
+  const run = () => importAndReport(text()) && props.onClose();
   return (
     <Modal
       title={t("Import")}
@@ -119,6 +106,8 @@ export function ImportDialog(props: { onClose: () => void }) {
   );
 }
 
+/** Select value for "no fixed interval". */
+const AUTO_INTERVAL = -1;
 const INTERVALS = [
   { v: 0, l: "Off" },
   { v: 60, l: "Every hour" },
@@ -133,23 +122,25 @@ export function GroupDialog(props: { group?: Group; subscription?: boolean; onCl
   const [name, setName] = createSignal(props.group?.name ?? "");
   const [url, setUrl] = createSignal(props.group?.url ?? "");
   const [ua, setUa] = createSignal(props.group?.ua ?? "");
-  const [interval, setIntervalV] = createSignal(props.group?.interval ?? 720);
+  const [interval, setIntervalV] = createSignal(props.group?.interval ?? AUTO_INTERVAL);
   const [busy, setBusy] = createSignal(false);
+  const chosenInterval = () => (interval() === AUTO_INTERVAL ? undefined : interval());
+  const hours = () => String(Math.round(((props.group?.providerInterval ?? DEFAULT_SUB_INTERVAL) / 60) * 10) / 10);
+  // keep showing an interval that is not one of ours
+  const intervals = () => (interval() === AUTO_INTERVAL || INTERVALS.some((i) => i.v === interval()) ? INTERVALS : [...INTERVALS, { v: interval(), l: `${Math.round(interval() / 6) / 10} h` }]);
 
   const save = async () => {
+    if (busy()) return;
     if (isSub() && !/^https?:\/\//i.test(url().trim())) return toast("warn", t("Enter a valid http(s) URL"));
     if (!props.group) {
       if (isSub()) {
         setBusy(true);
-        const id = await addSubscription(url().trim(), name().trim(), ua().trim());
-        mutateData((d) => {
-          const g = d.groups.find((x) => x.id === id);
-          if (g) g.interval = interval();
-        }, false);
+        await addSubscription(url().trim(), { name: name().trim(), ua: ua().trim(), interval: chosenInterval() });
         setBusy(false);
       } else {
         const id = uid();
         mutateData((d) => d.groups.push({ id, name: name().trim() || t("New group"), profiles: [] }), false);
+        setSettings({ selectedGroup: id });
       }
       props.onClose();
       return;
@@ -158,11 +149,14 @@ export function GroupDialog(props: { group?: Group; subscription?: boolean; onCl
     mutateData((d) => {
       const g = d.groups.find((x) => x.id === props.group!.id);
       if (!g) return;
-      g.name = name().trim() || g.name;
+      if (name().trim() && name().trim() !== g.name) {
+        g.name = name().trim();
+        g.autoName = undefined;
+      }
       if (isSub()) {
         g.url = url().trim();
         g.ua = ua().trim() || undefined;
-        g.interval = interval();
+        g.interval = chosenInterval();
       }
     }, false);
     if (urlChanged) updateSubscription(props.group.id);
@@ -173,6 +167,7 @@ export function GroupDialog(props: { group?: Group; subscription?: boolean; onCl
     <Modal
       title={props.group ? t(isSub() ? "Edit subscription" : "Edit group") : t(isSub() ? "Add subscription" : "New group")}
       onClose={props.onClose}
+      onSubmit={save}
       size="narrow"
       footer={
         <>
@@ -196,14 +191,15 @@ export function GroupDialog(props: { group?: Group; subscription?: boolean; onCl
       </Show>
       <div class="field">
         <label>{t("Name")}</label>
-        <input class="input" value={name()} placeholder={isSub() ? t("Taken from the provider if empty") : t("My servers")} onInput={(e) => setName(e.currentTarget.value)} />
+        <input class="input" value={name()} placeholder={isSub() ? t("Taken from the provider if empty") : t("My servers")} onInput={(e) => setName(e.currentTarget.value)} autofocus={!isSub()} />
       </div>
       <Show when={isSub()}>
         <div class="grid2">
           <div class="field">
             <label>{t("Auto update")}</label>
             <select class="select" value={interval()} onChange={(e) => setIntervalV(parseInt(e.currentTarget.value, 10))}>
-              <For each={INTERVALS}>{(i) => <option value={i.v}>{t(i.l)}</option>}</For>
+              <option value={AUTO_INTERVAL}>{t("Automatic ({n} h)").replace("{n}", hours())}</option>
+              <For each={intervals()}>{(i) => <option value={i.v}>{t(i.l)}</option>}</For>
             </select>
           </div>
           <div class="field">

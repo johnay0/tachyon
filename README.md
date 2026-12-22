@@ -27,17 +27,18 @@ It is a rewrite of [Throne](https://github.com/throneproj/Throne) (formerly Neko
 - One click to connect, with **instant server switching** on a running core and no restart.
 - **System proxy** (Windows, macOS, GNOME and KDE) or **TUN mode** to capture every app, with a one-time privilege grant (no admin prompt on every connect).
 - **Rule / Global / Direct** modes, switchable live.
-- An optional **Auto** server that always picks the fastest one in the group (urltest).
+- An **Auto** server in every group that always uses the fastest one (urltest).
+- A server with settings sing-box cannot load is **skipped and marked**, instead of stopping the whole group from connecting. If the core ever crashes, Tachyon reconnects.
 - Live traffic graph, totals, core memory, and your exit IP and location.
 
 **Servers**
 - Protocols: **VLESS** (including Reality and Vision), **VMess**, **Trojan**, **Shadowsocks** (including 2022 and plugins), **Hysteria2** (port hopping), **Hysteria**, **TUIC**, **AnyTLS**, **WireGuard**, **NaïveProxy**, **SSH**, **SOCKS** and **HTTP(S)**.
 - Transports: WebSocket, gRPC, HTTP/2, HTTPUpgrade and QUIC. Plus uTLS fingerprints, ECH and multiplexing (smux, yamux, h2mux).
-- Import from **share links, base64 subscriptions, Clash / Mihomo YAML, sing-box JSON and SIP008**. Paste a whole batch with **Ctrl+V** anywhere.
-- **Subscriptions**: auto-update, traffic and expiry bar, custom User-Agent, and updates through the proxy.
+- Import from **share links, base64 subscriptions, Clash / Mihomo YAML, sing-box JSON and SIP008**. Paste a whole batch with **Ctrl+V** on any page. Subscription links made for Clash, sing-box and Hiddify work too.
+- **Subscriptions**: auto-update at the interval the provider asks for (or your own), traffic and expiry bar, custom User-Agent, and updates through the proxy.
 - **Proxy chains**: tunnel through any number of hops.
 - Concurrent latency tests that run through the real core (a real URL test, not a TCP ping).
-- QR and link sharing, sort, de-duplicate, and remove dead servers.
+- QR and link sharing, sort, de-duplicate, and remove dead servers, with undo.
 - A form editor for every protocol, plus a raw JSON editor and a **Validate** button that asks sing-box itself.
 
 **Routing**
@@ -49,10 +50,11 @@ It is a rewrite of [Throne](https://github.com/throneproj/Throne) (formerly Neko
 
 **App**
 - Dark and light themes with 8 accent colours. English, 简体中文, Русский and فارسی (RTL).
-- Tray icon with quick toggles, launch at login, start minimized, close to tray.
-- Live connections table (sort, filter, close) and a live log viewer.
+- Tray icon with quick toggles and mode switching, launch at login, start minimized, close to tray.
+- Live connections table (sort, filter, close) and a live log viewer. Right-click a connection to always proxy, bypass or block that site or app.
 - Signed in-app updates.
-- The core always dies with the app, so there are no orphaned processes, and your system proxy is restored on exit.
+- The core always dies with the app, so there are no orphaned processes, and the system proxy you had before is put back on exit.
+- Servers and settings are saved safely, with a backup that is used if a file gets damaged.
 
 <table>
   <tr>
@@ -114,6 +116,7 @@ npm run fetch-core        # downloads the official sing-box for your platform
 npm run tauri dev         # run
 npm run tauri build       # installers in src-tauri/target/release/bundle
 npm test                  # parsers + config builder, validated by `sing-box check`
+cargo test --manifest-path src-tauri/Cargo.toml   # storage, system proxy, rule-set checks
 ```
 
 Run `npm run dev` on its own to get a browser preview with mock data, which is handy for UI work.
@@ -128,7 +131,8 @@ src/                    SolidJS + TypeScript UI and all app logic
   lib/engine.ts         connect/disconnect, latency tests, subscriptions, rule-sets
   lib/clash.ts          Clash API client (REST + WebSocket streams)
 src-tauri/              thin Rust shell: process supervision, system proxy, TUN privileges, tray
-scripts/fetch-core.mjs  pulls the pinned sing-box release (see "singbox" in package.json)
+scripts/fetch-core.mjs  pulls the pinned sing-box release and verifies its SHA-256
+                        ("singbox" in package.json + scripts/core-checksums.json)
 ```
 
 ## Credits

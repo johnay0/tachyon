@@ -1,12 +1,13 @@
 import { createEffect, createSignal, Match, onMount, Show, Switch as Sw, lazy, Suspense } from "solid-js";
 import { Icon } from "./components/Icon";
-import { ConfirmHost, MenuHost, Toasts } from "./components/ui";
+import { ConfirmHost, MenuHost, modalOpen, Toasts } from "./components/ui";
 import { TunDialog } from "./components/TunDialog";
 import { connections, pendingRestart, platform, settings, speed, status, coreVersion } from "./lib/store";
 import { page, setPage, type Page } from "./lib/ui";
 import { isRtl, t } from "./lib/i18n";
 import { formatSpeed } from "./lib/util";
-import { restart } from "./lib/engine";
+import { importFromClipboard, restart } from "./lib/engine";
+import { installUpdate, updateProgress, updateReady } from "./lib/updater";
 import { isTauri, windowAction } from "./lib/native";
 import { APP_VERSION } from "./lib/presets";
 import Home from "./pages/Home";
@@ -37,6 +38,9 @@ function applyTheme(theme: string, accent: string) {
   const sys = window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
   const resolved = theme === "system" ? sys : theme;
   root.dataset.theme = resolved;
+  try {
+    localStorage.setItem("tachyon:theme", resolved); // read before the first paint
+  } catch {}
   const [r, g, b] = hexToRgb(accent);
   const mix = (c: number, to: number, k: number) => Math.round(c + (to - c) * k);
   root.style.setProperty("--accent", accent);
@@ -58,12 +62,16 @@ export default function App() {
   });
   onMount(() => {
     window.matchMedia("(prefers-color-scheme: light)").addEventListener("change", () => setResolvedTheme(applyTheme(settings.theme, settings.accent)));
-    // keyboard: Ctrl/Cmd+1..6 to switch pages
+    // Ctrl/Cmd + 1…6 pages, V import from anywhere, F search. `code` rather than `key`
+    // for letters, so they work on Cyrillic and Persian layouts too.
     window.addEventListener("keydown", (e) => {
-      if ((e.ctrlKey || e.metaKey) && e.key >= "1" && e.key <= "6") {
-        setPage(NAV[parseInt(e.key, 10) - 1].id);
-        e.preventDefault();
-      }
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey || modalOpen()) return;
+      const typing = !!(e.target as HTMLElement | null)?.closest?.("input, textarea, select");
+      if (e.key >= "1" && e.key <= "6") setPage(NAV[parseInt(e.key, 10) - 1].id);
+      else if (e.code === "KeyV" && !typing) void importFromClipboard();
+      else if (e.code === "KeyF") document.querySelector<HTMLInputElement>(".search input")?.focus();
+      else return;
+      e.preventDefault();
     });
     // no browser context menu outside inputs
     window.addEventListener("contextmenu", (e) => {
@@ -126,6 +134,12 @@ export default function App() {
       <div class="main">
         <header class="titlebar" data-tauri-drag-region>
           <div class="drag" data-tauri-drag-region />
+          <Show when={updateReady()}>
+            <button class="pill-btn accent" onClick={() => installUpdate()} disabled={updateProgress() !== null}>
+              <Icon name="download" size={13} stroke={2.5} />
+              {updateProgress() !== null ? `${t("Downloading update…")} ${updateProgress()}%` : `${t("Update to")} ${updateReady()}`}
+            </button>
+          </Show>
           <Show when={pendingRestart()}>
             <button class="pill-btn" onClick={() => restart()}>
               <Icon name="refresh" size={13} stroke={2.5} />
@@ -134,13 +148,13 @@ export default function App() {
           </Show>
           <Show when={showControls()}>
             <div class="win-controls">
-              <button class="win-btn" onClick={() => windowAction("minimize")} aria-label="Minimize">
+              <button class="win-btn" onClick={() => windowAction("minimize")} aria-label={t("Minimize")}>
                 <Icon name="minus" size={15} />
               </button>
-              <button class="win-btn" onClick={() => windowAction("maximize")} aria-label="Maximize">
+              <button class="win-btn" onClick={() => windowAction("maximize")} aria-label={t("Maximize")}>
                 <Icon name="square" size={12} />
               </button>
-              <button class="win-btn close" onClick={() => windowAction("close")} aria-label="Close">
+              <button class="win-btn close" onClick={() => windowAction("close")} aria-label={t("Close")}>
                 <Icon name="x" size={16} />
               </button>
             </div>
